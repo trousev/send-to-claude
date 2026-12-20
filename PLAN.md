@@ -74,6 +74,26 @@ external orchestrator or the user launch template.
      worktree orchestration via launch template/scripts.
 
 
+7. **Phase 7: full desktop text editing — DONE**
+   - `TextEdit` selection model (anchor + active cursor, UTF-8 boundaries),
+     selection-aware insert/delete/paste, word/line/buffer navigation,
+     preferred-column vertical movement, bounded undo/redo (100 snapshots,
+     consecutive typing coalesced), mouse click/drag/double-click/Shift+click
+     mapping from actual rendered layout incl. prompt soft-wrap and scrolling.
+   - Keyboard action mapping refactored to pure `key_action(keysym, modifiers,
+     multiline)`: Ctrl+A/C/X/V/Z/Y, Insert/Shift+Delete aliases, Ctrl+arrows,
+     Ctrl+Backspace/Delete, Shift selection, Home/End, Ctrl+Home/End,
+     PageUp/PageDown; Ctrl/Alt/Super combos never insert printable chars;
+     single-line Enter moves to next field, prompt Enter inserts newline.
+   - X11 CLIPBOARD ownership: set_selection_owner, stored local text,
+     SelectionRequest responses for UTF8_STRING/TEXT/STRING/TARGETS with
+     change_property8/send_event, SelectionClear drops ownership; SelectionRequest
+     handled in the main loop and while waiting for paste. Selection rendering
+     highlight in single-line and wrapped prompt fields.
+   - README controls and limitations updated; real-display ydotoold/ydotool
+     verification (typing, selection, mouse drag/double-click, clipboard,
+     undo/redo, Ctrl+Enter launch).
+
 ## UX flow
 
 1. Global hotkey launches `send-to-claude`.

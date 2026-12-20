@@ -277,6 +277,8 @@ pub fn run_overlay(
                     caps: xkb.caps || (u16::from(state) & 2) != 0,
                     ctrl: xkb.ctrl || (u16::from(state) & 4) != 0,
                     group: xkb.group,
+                    alt: xkb.alt || (u16::from(state) & 8) != 0,
+                    super_key: xkb.super_key || (u16::from(state) & 64) != 0,
                 };
                 let keysym = keymap.keysym_with(detail, ks);
                 if debug_keys {

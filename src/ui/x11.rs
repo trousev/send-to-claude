@@ -1,6 +1,7 @@
 //! Thin X11 helpers on top of x11rb: WM-managed windows, backing pixmaps,
 //! image blits in strips, clipboard paste and XKB keyboard state.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +11,8 @@ use x11rb::protocol::xkb;
 use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, ClientMessageEvent,
     ConnectionExt as _, CreateGCAux, CreateWindowAux, Cursor, EventMask, Gcontext, ImageFormat,
-    ImageOrder, InputFocus, Pixmap, PropMode, VisualClass, Window, WindowClass,
+    ImageOrder, InputFocus, Pixmap, PropMode, SelectionClearEvent, SelectionNotifyEvent,
+    SelectionRequestEvent, VisualClass, Window, WindowClass, SELECTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -32,6 +34,8 @@ pub struct X11 {
     pub visual: u32,
     pub atom_clipboard: Atom,
     pub atom_utf8: Atom,
+    pub atom_text: Atom,
+    pub atom_targets: Atom,
     pub atom_paste: Atom,
     pub atom_wm_protocols: Atom,
     pub atom_wm_delete: Atom,
@@ -47,6 +51,44 @@ pub struct X11 {
     pub atom_net_wm_window_type_normal: Atom,
     pub atom_motif_wm_hints: Atom,
     xkb_ok: bool,
+    clipboard: RefCell<Option<ClipboardState>>,
+}
+
+struct ClipboardState {
+    owner: Window,
+    text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardTarget {
+    Utf8,
+    Text,
+    String,
+    Targets,
+    Unsupported,
+}
+
+fn encode_for_target(text: &str, target: ClipboardTarget) -> Vec<u8> {
+    match target {
+        ClipboardTarget::Utf8 | ClipboardTarget::Text => text.as_bytes().to_vec(),
+        // X STRING is Latin-1; replace unrepresentable chars.
+        ClipboardTarget::String => text
+            .chars()
+            .map(|c| if (c as u32) <= 0xff { c as u8 } else { b'?' })
+            .collect(),
+        ClipboardTarget::Targets | ClipboardTarget::Unsupported => Vec::new(),
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 pub struct Cursors {
@@ -155,6 +197,8 @@ impl X11 {
         };
         let atom_clipboard = intern("CLIPBOARD")?;
         let atom_utf8 = intern("UTF8_STRING")?;
+        let atom_text = intern("TEXT")?;
+        let atom_targets = intern("TARGETS")?;
         let atom_paste = intern("S2C_PASTE")?;
         let atom_wm_protocols = intern("WM_PROTOCOLS")?;
         let atom_wm_delete = intern("WM_DELETE_WINDOW")?;
@@ -184,6 +228,8 @@ impl X11 {
             visual,
             atom_clipboard,
             atom_utf8,
+            atom_text,
+            atom_targets,
             atom_paste,
             atom_wm_protocols,
             atom_wm_delete,
@@ -199,6 +245,7 @@ impl X11 {
             atom_net_wm_window_type_normal,
             atom_motif_wm_hints,
             xkb_ok,
+            clipboard: RefCell::new(None),
         })
     }
 
@@ -688,12 +735,153 @@ impl X11 {
             caps: (mods & 2) != 0,
             ctrl: (mods & 4) != 0,
             group: u8::from(reply.group) as usize,
+            alt: (mods & 8) != 0,
+            super_key: (mods & 64) != 0,
         }
     }
 
-    /// Ask the CLIPBOARD owner for UTF-8 text (short timeout).
-    /// Other X events received while waiting are appended to `pending`.
+    fn clipboard_target(&self, target: Atom) -> ClipboardTarget {
+        if target == self.atom_utf8 {
+            ClipboardTarget::Utf8
+        } else if target == self.atom_text {
+            ClipboardTarget::Text
+        } else if target == Atom::from(AtomEnum::STRING) {
+            ClipboardTarget::String
+        } else if target == self.atom_targets {
+            ClipboardTarget::Targets
+        } else {
+            ClipboardTarget::Unsupported
+        }
+    }
+
+    /// Become the CLIPBOARD owner and store `text` locally for paste and for
+    /// answering SelectionRequest from other clients.
+    pub fn set_clipboard(&self, win: Window, text: &str) -> Result<(), String> {
+        self.conn
+            .set_selection_owner(win, self.atom_clipboard, 0u32)
+            .map_err(|e| format!("set_selection_owner failed: {e}"))?;
+        *self.clipboard.borrow_mut() = Some(ClipboardState {
+            owner: win,
+            text: text.to_string(),
+        });
+        let _ = self.conn.flush();
+        Ok(())
+    }
+
+    /// Stored clipboard text if this app currently owns CLIPBOARD.
+    pub fn clipboard_owned_text(&self) -> Option<String> {
+        self.clipboard.borrow().as_ref().map(|c| c.text.clone())
+    }
+
+    pub fn handle_selection_clear(&self, ev: &SelectionClearEvent) {
+        if ev.selection == self.atom_clipboard {
+            let mut slot = self.clipboard.borrow_mut();
+            if slot.as_ref().map(|c| c.owner) == Some(ev.owner) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn write_clipboard_property(
+        &self,
+        requestor: Window,
+        property: Atom,
+        type_: Atom,
+        data: &[u8],
+    ) {
+        let data = if data.len() > u32::MAX as usize {
+            &data[..u32::MAX as usize]
+        } else {
+            data
+        };
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            requestor,
+            property,
+            type_,
+            8,
+            data.len() as u32,
+            data,
+        );
+    }
+
+    fn send_selection_notify(&self, ev: &SelectionRequestEvent, property: Atom) {
+        let notify = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: ev.time,
+            requestor: ev.requestor,
+            selection: ev.selection,
+            target: ev.target,
+            property,
+        };
+        let _ = self
+            .conn
+            .send_event(false, ev.requestor, EventMask::NO_EVENT, notify);
+        let _ = self.conn.flush();
+    }
+
+    /// Answer a SelectionRequest from another X client. Supports UTF8_STRING,
+    /// TEXT, STRING and TARGETS; rejects other targets with property None.
+    pub fn respond_selection_request(&self, ev: &SelectionRequestEvent) {
+        let mut prop = if ev.property == 0 {
+            ev.target
+        } else {
+            ev.property
+        };
+        let mut handled = false;
+        if ev.selection == self.atom_clipboard {
+            if let Some(text) = self.clipboard_owned_text() {
+                match self.clipboard_target(ev.target) {
+                    ClipboardTarget::Targets => {
+                        let atoms = [
+                            self.atom_utf8,
+                            self.atom_text,
+                            Atom::from(AtomEnum::STRING),
+                            self.atom_targets,
+                        ];
+                        let mut data = Vec::with_capacity(atoms.len() * 4);
+                        for a in atoms {
+                            data.extend_from_slice(&a.to_ne_bytes());
+                        }
+                        let _ = self.conn.change_property(
+                            PropMode::REPLACE,
+                            ev.requestor,
+                            prop,
+                            Atom::from(AtomEnum::ATOM),
+                            32,
+                            atoms.len() as u32,
+                            &data,
+                        );
+                        handled = true;
+                    }
+                    kind @ (ClipboardTarget::Utf8
+                    | ClipboardTarget::Text
+                    | ClipboardTarget::String) => {
+                        let max = self.conn.maximum_request_bytes().saturating_sub(1024);
+                        let text = truncate_utf8_bytes(&text, max);
+                        let data = encode_for_target(text, kind);
+                        self.write_clipboard_property(ev.requestor, prop, ev.target, &data);
+                        handled = true;
+                    }
+                    ClipboardTarget::Unsupported => {}
+                }
+            }
+        }
+        if !handled {
+            prop = 0;
+        }
+        self.send_selection_notify(ev, prop);
+    }
+
+    /// Ask the CLIPBOARD owner for UTF-8 text (short timeout). If this app owns
+    /// the clipboard, return the stored text directly. SelectionRequest events
+    /// received while waiting are answered immediately; other X events are
+    /// appended to `pending`.
     pub fn request_clipboard(&self, win: Window, pending: &mut VecDeque<Event>) -> Option<String> {
+        if let Some(text) = self.clipboard_owned_text() {
+            return Some(text);
+        }
         if self
             .conn
             .convert_selection(
@@ -708,20 +896,30 @@ impl X11 {
             return None;
         }
         let _ = self.conn.flush();
-        let deadline = Instant::now() + Duration::from_millis(400);
+        let deadline = Instant::now() + Duration::from_millis(800);
         loop {
             match self.conn.poll_for_event() {
-                Ok(Some(Event::SelectionNotify(ev))) if ev.requestor == win => {
+                Ok(Some(Event::SelectionRequest(ev))) => {
+                    self.respond_selection_request(&ev);
+                }
+                Ok(Some(Event::SelectionNotify(ev)))
+                    if ev.requestor == win && ev.selection == self.atom_clipboard =>
+                {
                     if ev.property == 0 {
                         return None;
                     }
+                    let prop = if ev.property == self.atom_paste {
+                        self.atom_paste
+                    } else {
+                        ev.property
+                    };
                     let reply = self
                         .conn
-                        .get_property(true, win, self.atom_paste, AtomEnum::ANY, 0, 1024 * 1024)
+                        .get_property(true, win, prop, AtomEnum::ANY, 0, 1024 * 1024)
                         .ok()?
                         .reply()
                         .ok()?;
-                    let _ = self.conn.delete_property(win, self.atom_paste);
+                    let _ = self.conn.delete_property(win, prop);
                     let decoded = String::from_utf8_lossy(&reply.value).into_owned();
                     let _ = self.conn.flush();
                     return Some(decoded);
@@ -756,6 +954,25 @@ mod tests {
         // Boundaries: row exactly at limit still yields one row.
         assert_eq!(rows_per_strip(1024, 10, 4096).unwrap(), 1);
         assert!(rows_per_strip(1025, 10, 4096).is_err());
+    }
+
+    #[test]
+    fn clipboard_target_encoding() {
+        assert_eq!(encode_for_target("abc", ClipboardTarget::Utf8), b"abc");
+        assert_eq!(
+            encode_for_target("Привет", ClipboardTarget::Utf8),
+            "Привет".as_bytes()
+        );
+        assert_eq!(
+            encode_for_target("Привет", ClipboardTarget::Text),
+            "Привет".as_bytes()
+        );
+        assert_eq!(
+            encode_for_target("café-Ж", ClipboardTarget::String),
+            vec![b'c', b'a', b'f', 0xe9, b'-', b'?']
+        );
+        assert_eq!(truncate_utf8_bytes("Привет", 3), "П");
+        assert_eq!(truncate_utf8_bytes("abc", 2), "ab");
     }
 
     #[test]

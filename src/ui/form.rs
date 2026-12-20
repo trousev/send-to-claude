@@ -19,9 +19,8 @@ use send_to_claude::template::{expand_template, launch, render_prompt, LaunchCon
 
 use crate::ui::gfx::{rgb, Canvas, Color, Fonts, Rect};
 use crate::ui::keys::{
-    keysym_to_char, move_cursor_vertical, wrap_lines, KeyState, TextEdit, WrapLine, XK_BACKSPACE,
-    XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_KP_ENTER, XK_LEFT, XK_NEXT, XK_PRIOR,
-    XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
+    key_action, keysym_to_char, move_cursor_vertical_steps, nearest_boundary, wrap_line_index,
+    wrap_lines, KeyAction, KeyState, TextEdit, WrapLine,
 };
 use crate::ui::x11::{Cursors, WindowRes, X11};
 
@@ -43,6 +42,7 @@ const ERROR: Color = rgb(0xff8a8a);
 const INFO: Color = rgb(0xa8bcff);
 const ROW_HOVER: Color = rgb(0x252c40);
 const FIELD_HOVER: Color = rgb(0x111624);
+const SELECTION_BG: Color = [0x3e, 0x5b, 0xd6, 0xd9];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field {
@@ -187,6 +187,27 @@ impl Layout {
     }
 }
 
+fn widget_field(w: Widget) -> Option<Field> {
+    match w {
+        Widget::ProjectInput => Some(Field::Project),
+        Widget::FolderInput => Some(Field::Folder),
+        Widget::PromptInput => Some(Field::Prompt),
+        Widget::AgentInput => Some(Field::Agent),
+        Widget::TemplateInput => Some(Field::Template),
+        _ => None,
+    }
+}
+
+fn field_rect(layout: &Layout, f: Field) -> Rect {
+    match f {
+        Field::Project => layout.project_input,
+        Field::Folder => layout.folder_input,
+        Field::Prompt => layout.prompt_input,
+        Field::Agent => layout.agent_input,
+        Field::Template => layout.template_input,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DirRow {
     name: String,
@@ -275,9 +296,25 @@ struct FormState {
     prompt_scroll: usize,
     dropdown: Option<Dropdown>,
     dir_picker: Option<DirPicker>,
+    /// Desired visual column preserved across consecutive vertical moves.
+    vertical_goal: Option<f32>,
+    /// Field currently being dragged with the primary mouse button.
+    dragging: Option<Field>,
+    /// Last primary click for double-click detection: (time, field, x, y).
+    last_click: Option<(Instant, Field, i32, i32)>,
 }
 
 impl FormState {
+    fn field(&self, f: Field) -> &TextEdit {
+        match f {
+            Field::Project => &self.project,
+            Field::Folder => &self.folder,
+            Field::Prompt => &self.prompt,
+            Field::Agent => &self.agent,
+            Field::Template => &self.template,
+        }
+    }
+
     fn field_mut(&mut self, f: Field) -> &mut TextEdit {
         match f {
             Field::Project => &mut self.project,
@@ -471,6 +508,17 @@ fn draw_single_line(
     } else {
         0.0
     };
+    if focused && !disabled {
+        if let Some((a, b)) = edit.selection_range() {
+            let x0 = inner.x as f32 - scroll + fonts.measure(&edit.text[..a], font_size, false);
+            let x1 = inner.x as f32 - scroll + fonts.measure(&edit.text[..b], font_size, false);
+            let cx0 = (x0.round() as i32).max(inner.x);
+            let cx1 = (x1.round() as i32).min(inner.x + inner.w);
+            if cx1 > cx0 {
+                canvas.fill_rect(Rect::new(cx0, inner.y, cx1 - cx0, inner.h), SELECTION_BG);
+            }
+        }
+    }
     if edit.text.is_empty() {
         if !placeholder.is_empty() {
             fonts.draw_text(
@@ -496,7 +544,7 @@ fn draw_single_line(
             Some(inner),
         );
     }
-    if focused && !disabled {
+    if focused && !disabled && !edit.has_selection() {
         let cx = fonts.measure(
             &edit.text[..edit.cursor.min(edit.text.len())],
             font_size,
@@ -519,15 +567,6 @@ fn prompt_wrap(fonts: &Fonts, text: &str, font_size: f32, avail: f32) -> Vec<Wra
     wrap_lines(text, avail.max(1.0), &measure)
 }
 
-fn cursor_line_index(lines: &[WrapLine], cursor: usize) -> usize {
-    for (i, l) in lines.iter().enumerate() {
-        if cursor >= l.start && cursor <= l.end {
-            return i;
-        }
-    }
-    lines.len().saturating_sub(1)
-}
-
 fn ensure_prompt_cursor_visible(state: &mut FormState, view: &View) {
     let s = view.scale;
     let font_size = 16.0 * s;
@@ -537,7 +576,7 @@ fn ensure_prompt_cursor_visible(state: &mut FormState, view: &View) {
     let line_h = font_size * 1.36;
     let visible = ((inner_h / line_h).floor() as usize).max(1);
     let lines = prompt_wrap(view.fonts, state.prompt.text(), font_size, inner_w);
-    let caret_line = cursor_line_index(&lines, state.prompt.cursor);
+    let caret_line = wrap_line_index(&lines, state.prompt.cursor);
     let max_scroll = lines.len().saturating_sub(visible);
     let mut scroll = state.prompt_scroll.min(max_scroll);
     if caret_line < scroll {
@@ -593,6 +632,39 @@ fn draw_prompt(canvas: &mut Canvas, view: &View, state: &FormState, focused: boo
             Some(inner),
         );
     } else {
+        if focused {
+            if let Some((sel_a, sel_b)) = state.prompt.selection_range() {
+                for vis_i in 0..visible.min(lines.len().saturating_sub(scroll)) {
+                    let line = lines[scroll + vis_i];
+                    let a = sel_a.max(line.start);
+                    let b = sel_b.min(line.end);
+                    if a < b {
+                        let x0 = inner.x as f32
+                            + view.fonts.measure(
+                                &state.prompt.text[line.start..a],
+                                font_size,
+                                false,
+                            );
+                        let x1 = inner.x as f32
+                            + view.fonts.measure(
+                                &state.prompt.text[line.start..b],
+                                font_size,
+                                false,
+                            );
+                        let cx0 = (x0.round() as i32).max(inner.x);
+                        let cx1 = (x1.round() as i32).min(inner.x + inner.w);
+                        let cy = inner.y as f32 + vis_i as f32 * line_h + 2.0 * s;
+                        let ch = (line_h - 4.0 * s).max(4.0) as i32;
+                        if cx1 > cx0 {
+                            canvas.fill_rect(
+                                Rect::new(cx0, cy.round() as i32, cx1 - cx0, ch),
+                                SELECTION_BG,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         for (vis_i, line_idx) in (scroll..lines.len()).take(visible).enumerate() {
             let line = lines[line_idx];
             let text = &state.prompt.text[line.start..line.end];
@@ -611,8 +683,8 @@ fn draw_prompt(canvas: &mut Canvas, view: &View, state: &FormState, focused: boo
             }
         }
     }
-    if focused {
-        let caret_line = cursor_line_index(&lines, state.prompt.cursor);
+    if focused && !state.prompt.has_selection() {
+        let caret_line = wrap_line_index(&lines, state.prompt.cursor);
         if caret_line >= scroll && caret_line < scroll + visible {
             let line = lines[caret_line];
             let end = state.prompt.cursor.min(line.end);
@@ -1283,81 +1355,120 @@ fn redraw(
     Ok(())
 }
 
-fn set_cursor_from_x_single(
-    edit: &mut TextEdit,
-    rect: Rect,
-    click_x: i32,
-    fonts: &Fonts,
-    scale: f32,
-    was_focused: bool,
-) {
-    let s = scale;
-    let pad = (14.0 * s) as i32;
-    let inner_w = (rect.w - pad * 2).max(1) as f32;
-    let font_size = 16.0 * s;
-    let scroll = if was_focused {
-        single_line_scroll(edit, inner_w, fonts, font_size)
-    } else {
-        0.0
-    };
-    let rel = click_x as f32 - (rect.x + pad) as f32 + scroll;
-    let mut best = 0usize;
-    let mut best_dist = f32::MAX;
-    for (idx, _) in edit.text.char_indices() {
-        let w = fonts.measure(&edit.text[..idx], font_size, false);
-        let d = (w - rel).abs();
-        if d < best_dist {
-            best_dist = d;
-            best = idx;
-        }
-    }
-    let end_w = fonts.measure(&edit.text, font_size, false);
-    if (end_w - rel).abs() < best_dist {
-        best = edit.text.len();
-    }
-    edit.cursor = best;
-}
-
-fn set_cursor_from_click_prompt(state: &mut FormState, view: &View, click_x: i32, click_y: i32) {
+fn prompt_metrics(view: &View) -> (Rect, f32, f32, usize) {
     let s = view.scale;
-    let l = &view.layout;
     let font_size = 16.0 * s;
     let line_h = font_size * 1.36;
     let pad = (14.0 * s) as i32;
     let inner = Rect::new(
-        l.prompt_input.x + pad,
-        l.prompt_input.y + (8.0 * s) as i32,
-        l.prompt_input.w - pad * 2,
-        l.prompt_input.h - (16.0 * s) as i32,
+        view.layout.prompt_input.x + pad,
+        view.layout.prompt_input.y + (8.0 * s) as i32,
+        view.layout.prompt_input.w - pad * 2,
+        view.layout.prompt_input.h - (16.0 * s) as i32,
     );
-    let lines = prompt_wrap(view.fonts, state.prompt.text(), font_size, inner.w as f32);
     let visible = ((inner.h as f32 / line_h).floor() as usize).max(1);
+    (inner, font_size, line_h, visible)
+}
+
+fn single_line_cursor_at(
+    edit: &TextEdit,
+    rect: Rect,
+    click_x: i32,
+    scroll: f32,
+    fonts: &Fonts,
+    scale: f32,
+) -> usize {
+    let pad = (14.0 * scale) as i32;
+    let font_size = 16.0 * scale;
+    let rel = click_x as f32 - (rect.x + pad) as f32 + scroll;
+    nearest_boundary(&edit.text, rel, &|t| fonts.measure(t, font_size, false))
+}
+
+fn prompt_cursor_at(text: &str, view: &View, click_x: i32, click_y: i32, scroll: usize) -> usize {
+    let (inner, font_size, line_h, visible) = prompt_metrics(view);
+    let lines = prompt_wrap(view.fonts, text, font_size, inner.w.max(1) as f32);
     let max_scroll = lines.len().saturating_sub(visible);
-    let scroll = state.prompt_scroll.min(max_scroll);
+    let scroll = scroll.min(max_scroll);
     let rel_y = (click_y - inner.y).max(0) as f32;
     let line_idx = (scroll + (rel_y / line_h).floor() as usize).min(lines.len().saturating_sub(1));
     let line = lines[line_idx];
     let rel_x = (click_x - inner.x) as f32;
-    let mut best = line.start;
-    let mut best_dist = f32::MAX;
-    for (rel, _) in state.prompt.text[line.start..line.end].char_indices() {
-        let abs = line.start + rel;
-        let w = view
-            .fonts
-            .measure(&state.prompt.text[line.start..abs], font_size, false);
-        let d = (w - rel_x).abs();
-        if d < best_dist {
-            best_dist = d;
-            best = abs;
+    let local = nearest_boundary(&text[line.start..line.end], rel_x, &|t| {
+        view.fonts.measure(t, font_size, false)
+    });
+    line.start + local
+}
+
+fn cursor_at_point(state: &FormState, view: &View, f: Field, mx: i32, my: i32) -> usize {
+    match f {
+        Field::Prompt => prompt_cursor_at(state.prompt.text(), view, mx, my, state.prompt_scroll),
+        _ => {
+            let rect = field_rect(&view.layout, f);
+            let s = view.scale;
+            let pad = (14.0 * s) as i32;
+            let inner_w = (rect.w - pad * 2).max(1) as f32;
+            let font_size = 16.0 * s;
+            let edit = state.field(f);
+            let scroll = if state.focus == Some(f) {
+                single_line_scroll(edit, inner_w, view.fonts, font_size)
+            } else {
+                0.0
+            };
+            single_line_cursor_at(edit, rect, mx, scroll, view.fonts, s)
         }
     }
-    let end_w = view
-        .fonts
-        .measure(&state.prompt.text[line.start..line.end], font_size, false);
-    if (end_w - rel_x).abs() < best_dist {
-        best = line.end;
+}
+
+fn update_prompt_drag(state: &mut FormState, view: &View, mx: i32, my: i32) {
+    let (inner, font_size, _line_h, visible) = prompt_metrics(view);
+    let lines = prompt_wrap(
+        view.fonts,
+        state.prompt.text(),
+        font_size,
+        inner.w.max(1) as f32,
+    );
+    let max_scroll = lines.len().saturating_sub(visible);
+    let mut scroll = state.prompt_scroll.min(max_scroll);
+    if my < inner.y {
+        scroll = scroll.saturating_sub(1);
+    } else if my >= inner.y + inner.h && scroll < max_scroll {
+        scroll += 1;
     }
-    state.prompt.cursor = best;
+    state.prompt_scroll = scroll;
+    let clamped_y = my.clamp(inner.y, (inner.y + inner.h - 1).max(inner.y));
+    let idx = prompt_cursor_at(state.prompt.text(), view, mx, clamped_y, scroll);
+    state.prompt.set_cursor(idx, true);
+    state.vertical_goal = None;
+}
+
+fn handle_field_press(state: &mut FormState, view: &View, f: Field, mx: i32, my: i32, shift: bool) {
+    let now = Instant::now();
+    let was_focused = state.focus == Some(f);
+    let click_idx = cursor_at_point(state, view, f, mx, my);
+    let is_double = !shift
+        && state
+            .last_click
+            .map(|(t, lf, lx, ly)| {
+                lf == f
+                    && now.duration_since(t) <= Duration::from_millis(400)
+                    && (mx - lx).abs() <= 6
+                    && (my - ly).abs() <= 6
+            })
+            .unwrap_or(false);
+    state.focus = Some(f);
+    state.vertical_goal = None;
+    if is_double {
+        state.field_mut(f).select_word_at(click_idx);
+        state.last_click = None;
+    } else {
+        let extend = shift && was_focused;
+        state.field_mut(f).set_cursor(click_idx, extend);
+        state.last_click = Some((now, f, mx, my));
+    }
+    state.dragging = Some(f);
+    if f == Field::Prompt {
+        ensure_prompt_cursor_visible(state, view);
+    }
 }
 
 fn apply_folder_selection(state: &mut FormState, folder: PathBuf) {
@@ -1553,6 +1664,9 @@ pub fn run_form(
         prompt_scroll: 0,
         dropdown: None,
         dir_picker: None,
+        vertical_goal: None,
+        dragging: None,
+        last_click: None,
     };
     ensure_prompt_cursor_visible(&mut state, &view);
 
@@ -1607,6 +1721,12 @@ pub fn run_form(
         let mut start_requested = false;
 
         match ev {
+            Event::SelectionRequest(e) => {
+                x11.respond_selection_request(&e);
+            }
+            Event::SelectionClear(e) => {
+                x11.handle_selection_clear(&e);
+            }
             Event::Expose(e) if e.window == res.win => {
                 x11.present_full(&res);
             }
@@ -1631,148 +1751,92 @@ pub fn run_form(
                     caps: xkb.caps || (u16::from(km_state) & 2) != 0,
                     ctrl: xkb.ctrl || (u16::from(km_state) & 4) != 0,
                     group: xkb.group,
+                    alt: xkb.alt || (u16::from(km_state) & 8) != 0,
+                    super_key: xkb.super_key || (u16::from(km_state) & 64) != 0,
                 };
                 let shift = st.shift;
                 let ctrl = st.ctrl;
                 let keysym = keymap.keysym_with(detail, st);
                 if debug_keys {
                     eprintln!(
-                        "S2C_DEBUG_KEYS form keycode={} state={:#x} shift={} caps={} ctrl={} group={} keysym={:#x} char={:?}",
+                        "S2C_DEBUG_KEYS form keycode={} state={:#x} shift={} caps={} ctrl={} alt={} super={} group={} keysym={:#x} char={:?}",
                         detail,
                         u16::from(km_state),
                         st.shift,
                         st.caps,
                         st.ctrl,
+                        st.alt,
+                        st.super_key,
                         st.group,
                         keysym,
                         keysym_to_char(keysym)
                     );
                 }
-                match keysym {
-                    XK_ESCAPE => {
-                        if state.dir_picker.is_some() {
-                            state.dir_picker = None;
+                let multiline = state.focus == Some(Field::Prompt);
+                let action = key_action(keysym, ctrl, shift, st.alt, st.super_key, multiline);
+                let popup_open = state.dir_picker.is_some() || state.dropdown.is_some();
+                if popup_open {
+                    // Modal popup/list: only Esc closes and Ctrl+Enter starts;
+                    // all other keys must not edit the fields behind it.
+                    match action {
+                        KeyAction::Escape => {
+                            if state.dir_picker.is_some() {
+                                state.dir_picker = None;
+                            } else {
+                                state.dropdown = None;
+                            }
                             state.hover = Hover::None;
                             need_redraw = true;
-                        } else if state.dropdown.is_some() {
-                            state.dropdown = None;
-                            state.hover = Hover::None;
-                            need_redraw = true;
-                        } else {
+                        }
+                        KeyAction::Start => {
+                            start_requested = true;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    if !matches!(
+                        action,
+                        KeyAction::MoveUp { .. }
+                            | KeyAction::MoveDown { .. }
+                            | KeyAction::PageUp { .. }
+                            | KeyAction::PageDown { .. }
+                    ) {
+                        state.vertical_goal = None;
+                    }
+                    match action {
+                        KeyAction::None => {}
+                        KeyAction::Escape => {
                             break FormOutcome::Cancelled;
                         }
-                    }
-                    XK_TAB => {
-                        state.focus = Some(cycle_focus(state.focus, !shift));
-                        if state.focus == Some(Field::Prompt) {
-                            ensure_prompt_cursor_visible(&mut state, &view);
+                        KeyAction::Start => {
+                            start_requested = true;
                         }
-                        need_redraw = true;
-                    }
-                    XK_RETURN | XK_KP_ENTER if ctrl => {
-                        start_requested = true;
-                    }
-                    XK_RETURN | XK_KP_ENTER => {
-                        if state.focus == Some(Field::Prompt) {
-                            state.prompt.insert_char('\n');
-                            ensure_prompt_cursor_visible(&mut state, &view);
-                            need_redraw = true;
-                        }
-                    }
-                    XK_BACKSPACE => {
-                        if let Some(f) = state.focus {
-                            state.field_mut(f).backspace();
-                            if f == Field::Prompt {
+                        KeyAction::NextField => {
+                            state.focus = Some(cycle_focus(state.focus, true));
+                            if state.focus == Some(Field::Prompt) {
                                 ensure_prompt_cursor_visible(&mut state, &view);
                             }
                             need_redraw = true;
                         }
-                    }
-                    XK_DELETE => {
-                        if let Some(f) = state.focus {
-                            state.field_mut(f).delete_forward();
-                            if f == Field::Prompt {
+                        KeyAction::PrevField => {
+                            state.focus = Some(cycle_focus(state.focus, false));
+                            if state.focus == Some(Field::Prompt) {
                                 ensure_prompt_cursor_visible(&mut state, &view);
                             }
                             need_redraw = true;
                         }
-                    }
-                    XK_LEFT => {
-                        if let Some(f) = state.focus {
-                            state.field_mut(f).move_left();
-                            if f == Field::Prompt {
-                                ensure_prompt_cursor_visible(&mut state, &view);
-                            }
-                            need_redraw = true;
-                        }
-                    }
-                    XK_RIGHT => {
-                        if let Some(f) = state.focus {
-                            state.field_mut(f).move_right();
-                            if f == Field::Prompt {
-                                ensure_prompt_cursor_visible(&mut state, &view);
-                            }
-                            need_redraw = true;
-                        }
-                    }
-                    XK_HOME => {
-                        if let Some(f) = state.focus {
-                            state.field_mut(f).move_home();
-                            if f == Field::Prompt {
-                                ensure_prompt_cursor_visible(&mut state, &view);
-                            }
-                            need_redraw = true;
-                        }
-                    }
-                    XK_END => {
-                        if let Some(f) = state.focus {
-                            state.field_mut(f).move_end();
-                            if f == Field::Prompt {
-                                ensure_prompt_cursor_visible(&mut state, &view);
-                            }
-                            need_redraw = true;
-                        }
-                    }
-                    XK_UP | XK_DOWN => {
-                        if state.focus == Some(Field::Prompt) {
-                            let s = view.scale;
-                            let font_size = 16.0 * s;
-                            let pad = (14.0 * s) as i32;
-                            let avail = (view.layout.prompt_input.w - pad * 2).max(1) as f32;
-                            let measure = |txt: &str| view.fonts.measure(txt, font_size, false);
-                            let dir = if keysym == XK_UP { -1 } else { 1 };
-                            if move_cursor_vertical(&mut state.prompt, dir, avail, &measure) {
-                                ensure_prompt_cursor_visible(&mut state, &view);
-                                need_redraw = true;
+                        KeyAction::Newline => {
+                            if let Some(f) = state.focus {
+                                if f == Field::Prompt && state.prompt.insert_char('\n') {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                    need_redraw = true;
+                                }
                             }
                         }
-                    }
-                    XK_PRIOR | XK_NEXT => {
-                        if state.focus == Some(Field::Prompt) {
-                            let delta = if keysym == XK_PRIOR { -3i32 } else { 3i32 };
-                            let new_scroll = (state.prompt_scroll as i32 + delta).max(0) as usize;
-                            state.prompt_scroll = new_scroll;
-                            let s = view.scale;
-                            let font_size = 16.0 * s;
-                            let pad = (14.0 * s) as i32;
-                            let inner_w = (view.layout.prompt_input.w - pad * 2).max(1) as f32;
-                            let inner_h =
-                                (view.layout.prompt_input.h - (16.0 * s) as i32).max(1) as f32;
-                            let visible = ((inner_h / (font_size * 1.36)).floor() as usize).max(1);
-                            let lines =
-                                prompt_wrap(view.fonts, state.prompt.text(), font_size, inner_w);
-                            state.prompt_scroll =
-                                state.prompt_scroll.min(lines.len().saturating_sub(visible));
-                            need_redraw = true;
-                        }
-                    }
-                    _ => {
-                        // Ctrl+V paste.
-                        if ctrl && (keysym == 0x76 || keysym == 0x56) {
-                            if let Some(text) = x11.request_clipboard(res.win, &mut pending) {
-                                if let Some(f) = state.focus {
-                                    let allow_nl = f == Field::Prompt;
-                                    state.field_mut(f).insert_text(&text, allow_nl);
+                        KeyAction::Insert(ch) => {
+                            if let Some(f) = state.focus {
+                                let changed = state.field_mut(f).insert_char(ch);
+                                if changed {
                                     if f == Field::Project {
                                         state.auto_project = false;
                                     }
@@ -1782,11 +1846,194 @@ pub fn run_form(
                                     need_redraw = true;
                                 }
                             }
-                        } else if !ctrl {
-                            if let Some(ch) = keysym_to_char(keysym) {
-                                if !ch.is_control() {
-                                    if let Some(f) = state.focus {
-                                        state.field_mut(f).insert_char(ch);
+                        }
+                        KeyAction::Backspace
+                        | KeyAction::Delete
+                        | KeyAction::DeleteWordBackward
+                        | KeyAction::DeleteWordForward => {
+                            if let Some(f) = state.focus {
+                                let changed = match action {
+                                    KeyAction::Backspace => state.field_mut(f).backspace(),
+                                    KeyAction::Delete => state.field_mut(f).delete_forward(),
+                                    KeyAction::DeleteWordBackward => {
+                                        state.field_mut(f).delete_word_backward()
+                                    }
+                                    KeyAction::DeleteWordForward => {
+                                        state.field_mut(f).delete_word_forward()
+                                    }
+                                    _ => false,
+                                };
+                                if changed {
+                                    if f == Field::Project {
+                                        state.auto_project = false;
+                                    }
+                                    if f == Field::Prompt {
+                                        ensure_prompt_cursor_visible(&mut state, &view);
+                                    }
+                                    need_redraw = true;
+                                }
+                            }
+                        }
+                        KeyAction::MoveLeft { extend } => {
+                            if let Some(f) = state.focus {
+                                state.field_mut(f).move_left_ext(extend);
+                                if f == Field::Prompt {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        KeyAction::MoveRight { extend } => {
+                            if let Some(f) = state.focus {
+                                state.field_mut(f).move_right_ext(extend);
+                                if f == Field::Prompt {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        KeyAction::WordLeft { extend } => {
+                            if let Some(f) = state.focus {
+                                state.field_mut(f).move_word_left_ext(extend);
+                                if f == Field::Prompt {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        KeyAction::WordRight { extend } => {
+                            if let Some(f) = state.focus {
+                                state.field_mut(f).move_word_right_ext(extend);
+                                if f == Field::Prompt {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        KeyAction::Home { extend, buffer } => {
+                            if let Some(f) = state.focus {
+                                if buffer {
+                                    state.field_mut(f).move_buffer_start_ext(extend);
+                                } else {
+                                    state.field_mut(f).move_home_ext(extend);
+                                }
+                                if f == Field::Prompt {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        KeyAction::End { extend, buffer } => {
+                            if let Some(f) = state.focus {
+                                if buffer {
+                                    state.field_mut(f).move_buffer_end_ext(extend);
+                                } else {
+                                    state.field_mut(f).move_end_ext(extend);
+                                }
+                                if f == Field::Prompt {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        KeyAction::MoveUp { extend } | KeyAction::MoveDown { extend } => {
+                            if state.focus == Some(Field::Prompt) {
+                                let s = view.scale;
+                                let font_size = 16.0 * s;
+                                let pad = (14.0 * s) as i32;
+                                let avail = (view.layout.prompt_input.w - pad * 2).max(1) as f32;
+                                let measure = |txt: &str| view.fonts.measure(txt, font_size, false);
+                                let dir = if matches!(action, KeyAction::MoveUp { .. }) {
+                                    -1
+                                } else {
+                                    1
+                                };
+                                if move_cursor_vertical_steps(
+                                    &mut state.prompt,
+                                    dir,
+                                    1,
+                                    avail,
+                                    &measure,
+                                    &mut state.vertical_goal,
+                                    extend,
+                                ) {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                    need_redraw = true;
+                                }
+                            }
+                        }
+                        KeyAction::PageUp { extend } | KeyAction::PageDown { extend } => {
+                            if state.focus == Some(Field::Prompt) {
+                                let s = view.scale;
+                                let font_size = 16.0 * s;
+                                let pad = (14.0 * s) as i32;
+                                let avail = (view.layout.prompt_input.w - pad * 2).max(1) as f32;
+                                let measure = |txt: &str| view.fonts.measure(txt, font_size, false);
+                                let steps = prompt_metrics(&view).3;
+                                let dir = if matches!(action, KeyAction::PageUp { .. }) {
+                                    -1
+                                } else {
+                                    1
+                                };
+                                if move_cursor_vertical_steps(
+                                    &mut state.prompt,
+                                    dir,
+                                    steps,
+                                    avail,
+                                    &measure,
+                                    &mut state.vertical_goal,
+                                    extend,
+                                ) {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                    need_redraw = true;
+                                }
+                            }
+                        }
+                        KeyAction::SelectAll => {
+                            if let Some(f) = state.focus {
+                                state.field_mut(f).select_all();
+                                if f == Field::Prompt {
+                                    ensure_prompt_cursor_visible(&mut state, &view);
+                                }
+                                need_redraw = true;
+                            }
+                        }
+                        KeyAction::Copy => {
+                            if let Some(f) = state.focus {
+                                if let Some(text) =
+                                    state.field(f).selection_text().map(str::to_string)
+                                {
+                                    let _ = x11.set_clipboard(res.win, &text);
+                                }
+                            }
+                        }
+                        KeyAction::Cut => {
+                            if let Some(f) = state.focus {
+                                if let Some(text) =
+                                    state.field(f).selection_text().map(str::to_string)
+                                {
+                                    if x11.set_clipboard(res.win, &text).is_ok() {
+                                        let changed = state.field_mut(f).delete_selection();
+                                        if changed {
+                                            if f == Field::Project {
+                                                state.auto_project = false;
+                                            }
+                                            if f == Field::Prompt {
+                                                ensure_prompt_cursor_visible(&mut state, &view);
+                                            }
+                                            need_redraw = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        KeyAction::Paste => {
+                            if let Some(f) = state.focus {
+                                if let Some(text) = x11.request_clipboard(res.win, &mut pending) {
+                                    let allow_newlines = f == Field::Prompt;
+                                    let changed =
+                                        state.field_mut(f).insert_text(&text, allow_newlines);
+                                    if changed {
                                         if f == Field::Project {
                                             state.auto_project = false;
                                         }
@@ -1798,6 +2045,34 @@ pub fn run_form(
                                 }
                             }
                         }
+                        KeyAction::Undo => {
+                            if let Some(f) = state.focus {
+                                let changed = state.field_mut(f).undo();
+                                if changed {
+                                    if f == Field::Project {
+                                        state.auto_project = false;
+                                    }
+                                    if f == Field::Prompt {
+                                        ensure_prompt_cursor_visible(&mut state, &view);
+                                    }
+                                    need_redraw = true;
+                                }
+                            }
+                        }
+                        KeyAction::Redo => {
+                            if let Some(f) = state.focus {
+                                let changed = state.field_mut(f).redo();
+                                if changed {
+                                    if f == Field::Project {
+                                        state.auto_project = false;
+                                    }
+                                    if f == Field::Prompt {
+                                        ensure_prompt_cursor_visible(&mut state, &view);
+                                    }
+                                    need_redraw = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1805,13 +2080,19 @@ pub fn run_form(
                 detail,
                 event_x,
                 event_y,
+                state: btn_state,
                 ..
             }) => {
+                let shift_click = (u16::from(btn_state) & 1) != 0;
                 x11.focus(res.win);
                 let mx = event_x as i32;
                 let my = event_y as i32;
+                if detail == 1 {
+                    state.dragging = None;
+                }
                 match detail {
                     4 | 5 => {
+                        state.vertical_goal = None;
                         let down = detail == 5;
                         let delta = if down { 1i32 } else { -1i32 };
                         if let Some(dp) = state.dir_picker.as_mut() {
@@ -1905,39 +2186,29 @@ pub fn run_form(
                             state.hover = Hover::None;
                             need_redraw = true;
                         } else {
+                            state.dragging = None;
                             match view.layout.hit(mx, my) {
-                                Some(Widget::ProjectInput) => {
-                                    let was_focused = state.focus == Some(Field::Project);
-                                    state.focus = Some(Field::Project);
-                                    set_cursor_from_x_single(
-                                        &mut state.project,
-                                        view.layout.project_input,
-                                        mx,
-                                        view.fonts,
-                                        view.scale,
-                                        was_focused,
-                                    );
-                                    need_redraw = true;
+                                Some(w) if widget_field(w).is_some() => {
+                                    if let Some(f) = widget_field(w) {
+                                        handle_field_press(
+                                            &mut state,
+                                            &view,
+                                            f,
+                                            mx,
+                                            my,
+                                            shift_click,
+                                        );
+                                        need_redraw = true;
+                                    }
                                 }
                                 Some(Widget::ProjectBtn) => {
+                                    state.last_click = None;
                                     state.dropdown = Some(Dropdown { scroll: 0 });
                                     state.hover = Hover::None;
                                     need_redraw = true;
                                 }
-                                Some(Widget::FolderInput) => {
-                                    let was_focused = state.focus == Some(Field::Folder);
-                                    state.focus = Some(Field::Folder);
-                                    set_cursor_from_x_single(
-                                        &mut state.folder,
-                                        view.layout.folder_input,
-                                        mx,
-                                        view.fonts,
-                                        view.scale,
-                                        was_focused,
-                                    );
-                                    need_redraw = true;
-                                }
                                 Some(Widget::FolderBtn) => {
+                                    state.last_click = None;
                                     let start = {
                                         let f = expand_folder(state.folder.text());
                                         let p = PathBuf::from(&f);
@@ -1952,50 +2223,21 @@ pub fn run_form(
                                     state.hover = Hover::None;
                                     need_redraw = true;
                                 }
-                                Some(Widget::PromptInput) => {
-                                    state.focus = Some(Field::Prompt);
-                                    set_cursor_from_click_prompt(&mut state, &view, mx, my);
-                                    ensure_prompt_cursor_visible(&mut state, &view);
-                                    need_redraw = true;
-                                }
-                                Some(Widget::AgentInput) => {
-                                    let was_focused = state.focus == Some(Field::Agent);
-                                    state.focus = Some(Field::Agent);
-                                    set_cursor_from_x_single(
-                                        &mut state.agent,
-                                        view.layout.agent_input,
-                                        mx,
-                                        view.fonts,
-                                        view.scale,
-                                        was_focused,
-                                    );
-                                    need_redraw = true;
-                                }
-                                Some(Widget::TemplateInput) => {
-                                    let was_focused = state.focus == Some(Field::Template);
-                                    state.focus = Some(Field::Template);
-                                    set_cursor_from_x_single(
-                                        &mut state.template,
-                                        view.layout.template_input,
-                                        mx,
-                                        view.fonts,
-                                        view.scale,
-                                        was_focused,
-                                    );
-                                    need_redraw = true;
-                                }
                                 Some(Widget::CancelBtn) => {
                                     break FormOutcome::Cancelled;
                                 }
                                 Some(Widget::StartBtn) => {
+                                    state.last_click = None;
                                     start_requested = true;
                                 }
                                 None => {
+                                    state.last_click = None;
                                     if state.focus.is_some() {
                                         state.focus = None;
                                         need_redraw = true;
                                     }
                                 }
+                                Some(_) => {}
                             }
                         }
                     }
@@ -2010,6 +2252,16 @@ pub fn run_form(
             }) if event == res.win => {
                 let mx = event_x as i32;
                 let my = event_y as i32;
+                if let Some(df) = state.dragging {
+                    if df == Field::Prompt {
+                        update_prompt_drag(&mut state, &view, mx, my);
+                    } else {
+                        let idx = cursor_at_point(&state, &view, df, mx, my);
+                        state.field_mut(df).set_cursor(idx, true);
+                        state.vertical_goal = None;
+                    }
+                    need_redraw = true;
+                }
                 let new_hover = if let Some(dp) = state.dir_picker.as_ref() {
                     let l = &view.layout;
                     if l.dir_select_btn.contains(mx as f32, my as f32) {
@@ -2071,7 +2323,11 @@ pub fn run_form(
                     need_redraw = true;
                 }
             }
-            Event::ButtonRelease(ButtonReleaseEvent { .. }) => {}
+            Event::ButtonRelease(ButtonReleaseEvent { detail, .. }) => {
+                if detail == 1 {
+                    state.dragging = None;
+                }
+            }
             Event::Error(e) => eprintln!("X11 error (form): {e:?}"),
             _ => {}
         }
