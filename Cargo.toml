@@ -9,7 +9,7 @@ description = "Screenshot selection -> prompt -> launch a coding agent"
 # NOTE: Cargo.lock pins owned_ttf_parser to 0.25.1 (yanked) because
 # ab_glyph 0.2.32 does not compile against owned_ttf_parser 0.25.3.
 # Do not run `cargo update` for owned_ttf_parser without checking ab_glyph.
-ab_glyph = "=0.2.32"
+ab_glyph = "=0.2.33"
 png = "=0.17.16"
 x11rb = { version = "=0.13.2", features = ["xkb"] }
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
