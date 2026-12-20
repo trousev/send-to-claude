@@ -50,6 +50,14 @@ scripts/build-appimage.sh
 `squashfs-tools` (`mksquashfs`); `appimagetool` при необходимости скачивается в
 `~/.cache/send-to-claude-tools/` (можно указать свой через `APPIMAGETOOL=/path`).
 
+Релизы собираются в GitHub Actions (`.github/workflows/release.yml`, Ubuntu 22.04,
+x86_64):
+
+- пуш тега вида `v*` (например `v0.1.0`) запускает тесты, сборку AppImage и
+  публикацию GitHub Release с ассетом `send-to-claude-<версия>-x86_64.AppImage`;
+- ручной запуск workflow (`workflow_dispatch`) собирает AppImage и загружает его
+  как артефакт `send-to-claude-AppImage` (хранится 30 дней).
+
 ## Использование
 
 ```sh

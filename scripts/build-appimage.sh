@@ -37,7 +37,7 @@ APPDIR="$DIST/AppDir"
 OUTPUT="$DIST/send-to-claude-${VERSION}-${ARCH}.AppImage"
 
 echo "==> Building release binary (version $VERSION)"
-cargo build --release
+cargo build --release --locked
 
 BIN="$ROOT/target/release/send-to-claude"
 if [[ ! -x "$BIN" ]]; then
