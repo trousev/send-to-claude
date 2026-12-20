@@ -118,26 +118,71 @@ external orchestrator or the user launch template.
    - UI settings/form screens are deferred to phase B2; old form adapted
      minimally to compile and keep launching roughly working.
 
-## UX flow (target; UI screens are phase B2)
+9. **Phase B2: full UI (profiles + settings + AI metadata) — DONE**
+   - Main form replaced with exactly three choices: Agent dropdown (selected
+     name + muted truncated command preview), Project dropdown (selected name +
+     muted `Папка: … · Заголовок: …` preview), auto-focused multiline Prompt;
+     Settings (Ctrl+,/button), Cancel, primary Start buttons; empty-profile
+     hints and missing-selection errors. Last agent/project preselected,
+     persisted on selection change and on Start, invalid stored last falls back
+     to first.
+   - Settings modal (`ui/form.rs`): scrim + large centered panel, tabs Агенты /
+     Проекты / DeepInfra; scrollable profile lists with «+ Новый», full-text
+     editors (single-line and wrapped multiline command with scroll), dirty
+     marker, Save/Delete with two-click confirm, explicit validation (required
+     fields, duplicate/rename rules, project directory exists, auto-fill from
+     directory picker only when empty/auto), atomic config save, key-preserving
+     selection fallback, DeepInfra key editor + fallback detection without
+     printing secrets.
+   - Unsaved-editor semantics: Save applies immediately; Done/Esc/tab/list
+     switch auto-apply valid dirty edits, otherwise show validation error and
+     stay (no silent data loss); directory picker opens above settings and Esc
+     closes it first. Typing in settings fields uses field-rect dirty redraw;
+     modal open/close/tab/list/popup changes redraw fully; clipboard, selection
+     drag/double-click, undo/redo, wrapped navigation and shortcuts work in all
+     settings fields.
+   - Start flow: validate profiles/folder, resolve key, show status before
+     blocking AI call, encode PNG, `generate_problem_meta`, redacted `AI:`
+     errors with retry, save shot, `render_prompt`, `LaunchContext` from project
+     profile + AI metadata, `expand_template`, persist config, detached
+     `launch`, immediate exit(0); errors stay in form.
+   - Unit tests for settings validation/commit/rename/delete, selection
+     fallback, auto-fill, API trim/empty, shortcut detection, secret redaction;
+     real-display release tests (menus/modals/dropdowns/picker/errors, profile
+     CRUD persistence, relaunch preselect, live DeepInfra metadata + harmless
+     agent output, fake-key error stay/no leak, no-key error, legacy migration
+     smoke); README/PLAN updated; release binary ~1.8 MB.
+
+## UX flow (phase B2 implemented)
 
 1. Global hotkey launches `send-to-claude`.
 2. App immediately captures the full screen via portal (blocking; ~fast).
 3. Fullscreen overlay shows frozen screen with dimming and crosshair/selection.
 4. On mouse-up, crop selection (image is saved later, on successful Start, to
    `<data>/shots/shot-YYYYMMDD-HHMMSS.png`).
-5. Form window exposes exactly three choices: **Agent profile**, **Project
-   profile**, **Prompt** (profiles configured beforehand in settings, last used
-   preselected). Old form remains until B2 replaces it.
-6. "Start":
-   - validate folder exists and is a directory;
-   - save shot via `save_shot`;
+5. Form window exposes exactly three choices: **Агент** (dropdown profile),
+   **Проект** (dropdown profile), **Промпт** (multiline, auto-focused). Last
+   used agent/project are preselected; selection changes persist immediately.
+   Profiles are created/edited in the Settings modal (tabs Агенты, Проекты,
+   DeepInfra; Ctrl+, or «Настройки» button; Esc/Готово; dirty-region typing,
+   auto-apply valid dirty on Done/Esc/tab/selection change, inline validation).
+6. "Start" (`Ctrl+Enter` or button):
+   - validate selected agent and project (folder exists and is a directory);
+     prompt may be empty;
+   - resolve API key (config → env → ~/.secrets); missing key shows a clear red
+     error and does not call network;
+   - encode PNG, show «Анализирую скриншот…» and present before the blocking
+     call;
    - generate AI metadata once via DeepInfra: `generate_problem_meta(key, png,
-     raw_user_prompt)` → `problem_title`, `branch_name` (raw user prompt is
-     passed before `render_prompt` appends the screenshot path);
-   - `render_prompt(user_prompt, shot_path)`, `expand_template(agent.command,
-     ctx)`, `launch` (cwd = `$folder`); worktree creation, if desired, happens
-     inside the profile command or an external orchestrator;
-   - update `last_agent`/`last_project` and save config best-effort.
+     raw_user_prompt)` → `problem_title`, `branch_name`; errors show red
+     `AI: ...` with the key redacted and stay open for retry;
+   - `save_shot`, `render_prompt(raw_prompt, shot_path)`, build `LaunchContext`
+     from the project profile (`project`, `folder`, `title`) + AI metadata,
+     `expand_template(agent.command, ctx)`, `launch` (cwd = `$folder`);
+   - persist `last_agent`/`last_project` (and all settings changes were saved
+     atomically); config save failure shows a clear error and stays;
+   - worktree creation, if desired, happens inside the profile command or an
+     external orchestrator.
 7. Exit the app; the terminal/agent is now running.
 
 Global hotkey (GNOME): Settings -> Keyboard -> Custom Shortcuts -> add command
@@ -177,8 +222,10 @@ may appear the first time).
   text rendering/measuring.
 - `ui/selection.rs` — fullscreen overlay state machine, dim/bright redraws,
   coordinate mapping, hint.
-- `ui/form.rs` — legacy form layout/render/editing, minimally adapted in B1;
-  settings + three-choice form pending B2.
+- `ui/form.rs` — three-choice main form, settings modal (agents/projects/
+  DeepInfra), dropdowns, directory picker above settings, per-field dirty
+  redraw, generalized text editing/clipboard in all fields, AI metadata start
+  flow and launch integration.
 
 ## Placeholders
 
@@ -353,5 +400,9 @@ matching `SEND_TO_CLAUDE_*` env vars).
   `~/Изображения`); `--screenshot` verifies PNG loading;
   `--dry-run --project ... --prompt ... --screenshot ...` prints the expanded
   command without creating files or launching.
-- Later GUI phases: manual checks on XWayland fullscreen overlay and form,
-  plus pure-function tests for hit-testing/layout.
+- GUI phases B2: unit tests for settings validation/commit/delete/fallback,
+  dirty marker/redraw, shortcuts and secret redaction; manual real-display
+  checks on XWayland overlay/form (three-choice form, dropdowns, settings tabs,
+  directory picker, profile CRUD persistence, relaunch preselection, live
+  DeepInfra metadata + harmless agent output, fake-key/no-key error paths,
+  legacy migration smoke).

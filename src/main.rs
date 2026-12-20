@@ -79,7 +79,9 @@ fn print_help() {
          \n\
          Without options the GUI starts immediately: the screen is captured via\n\
          the XDG portal, a fullscreen overlay lets you drag a selection, then a\n\
-         form asks for project/folder/prompt and launches the agent.\n\
+         form offers three choices (agent profile, project profile, prompt) and a\n\
+         Settings modal (Ctrl+,); Start generates problem metadata via DeepInfra\n\
+         and launches the selected agent profile.\n\
          \n\
          OPTIONS:\n\
          \t-h, --help                 Print this help\n\
