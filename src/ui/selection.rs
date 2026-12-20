@@ -9,7 +9,7 @@ use x11rb::protocol::Event;
 use send_to_claude::image::{crop_rect, scale_nearest, RgbaImage};
 
 use crate::ui::gfx::{rgb, Canvas, Fonts, Rect};
-use crate::ui::keys::{KeyState, XK_ESCAPE};
+use crate::ui::keys::{coalesce_consecutive, KeyState, XK_ESCAPE};
 use crate::ui::x11::{Cursors, WindowRes, X11};
 
 pub enum SelectionOutcome {
@@ -170,6 +170,70 @@ fn normalize_rect(x0: i32, y0: i32, x1: i32, y1: i32, max_w: i32, max_h: i32) ->
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paint_selection_rect(
+    x11: &X11,
+    res: &WindowRes,
+    dim: &RgbaImage,
+    display: &RgbaImage,
+    hint: &Canvas,
+    pad: i32,
+    hint_rect: Rect,
+    cur_rect: &mut Option<Rect>,
+    new_rect: Option<Rect>,
+) -> Result<(), String> {
+    if *cur_rect == new_rect {
+        return Ok(());
+    }
+    let max_w = x11.width as i32;
+    let max_h = x11.height as i32;
+    let old_exp = cur_rect.map(|old| expand_rect(old, pad, max_w, max_h));
+    if let Some(old) = old_exp {
+        restore_dim_region(x11, res, dim, old)?;
+    }
+    match new_rect {
+        Some(nr) => {
+            if nr.w > 0 && nr.h > 0 {
+                x11.blit_rgba_region(
+                    res.back,
+                    res.gc,
+                    display,
+                    nr.x as u32,
+                    nr.y as u32,
+                    nr.w as u32,
+                    nr.h as u32,
+                    nr.x,
+                    nr.y,
+                )?;
+                draw_border(x11, res, nr, [0x60, 0xa5, 0xfa]);
+            }
+            blit_hint(x11, res, hint);
+            let mut dirty = expand_rect(nr, pad, max_w, max_h);
+            if let Some(old) = old_exp {
+                dirty = union_rect(dirty, old);
+            }
+            dirty = union_rect(dirty, hint_rect);
+            x11.copy_back_to_window(res, dirty);
+            x11.flush();
+            *cur_rect = Some(nr);
+        }
+        None => {
+            if old_exp.is_some() {
+                blit_hint(x11, res, hint);
+                let mut dirty = Rect::new(0, 0, 0, 0);
+                if let Some(old) = old_exp {
+                    dirty = old;
+                }
+                dirty = union_rect(dirty, hint_rect);
+                x11.copy_back_to_window(res, dirty);
+                x11.flush();
+            }
+            *cur_rect = None;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn restore_dim_region(
     x11: &X11,
     res: &WindowRes,
@@ -247,168 +311,152 @@ pub fn run_overlay(
     let mut drag_start: Option<(i32, i32)> = None;
     let mut cur_rect: Option<Rect> = None;
 
-    let result = loop {
-        let ev = match x11.conn.wait_for_event() {
+    let result = 'main: loop {
+        let first = match x11.conn.wait_for_event() {
             Ok(ev) => ev,
             Err(e) => {
                 x11.destroy_window(res);
                 return Err(format!("X11 event error: {e}"));
             }
         };
-        match ev {
-            Event::Expose(e) if e.window == res.win => {
-                x11.copy_back_to_window(&res, full);
-                x11.flush();
-            }
-            Event::ClientMessage(e)
-                if e.window == res.win
-                    && e.type_ == x11.atom_wm_protocols
-                    && e.data.as_data32()[0] == x11.atom_wm_delete =>
-            {
-                break SelectionOutcome::Cancelled;
-            }
-            Event::MapNotify(e) if e.window == res.win => {
-                x11.focus(res.win);
-            }
-            Event::KeyPress(KeyPressEvent { detail, state, .. }) => {
-                let xkb = x11.key_state();
-                let ks = KeyState {
-                    shift: xkb.shift || (u16::from(state) & 1) != 0,
-                    caps: xkb.caps || (u16::from(state) & 2) != 0,
-                    ctrl: xkb.ctrl || (u16::from(state) & 4) != 0,
-                    group: xkb.group,
-                    alt: xkb.alt || (u16::from(state) & 8) != 0,
-                    super_key: xkb.super_key || (u16::from(state) & 64) != 0,
-                };
-                let keysym = keymap.keysym_with(detail, ks);
-                if debug_keys {
-                    eprintln!(
-                        "S2C_DEBUG_KEYS selection keycode={} state={:#x} shift={} caps={} group={} keysym={:#x}",
-                        detail, u16::from(state), ks.shift, ks.caps, ks.group, keysym
-                    );
+        let mut batch = vec![first];
+        while let Ok(Some(e)) = x11.conn.poll_for_event() {
+            batch.push(e);
+        }
+        let events = coalesce_consecutive(batch, |ev| matches!(ev, Event::MotionNotify(_)));
+        let mut pending_motion: Option<(i32, i32)> = None;
+        let mut reset_selection = false;
+        for ev in events {
+            match ev {
+                Event::Expose(e) if e.window == res.win => {
+                    x11.copy_back_to_window(&res, full);
+                    x11.flush();
                 }
-                if keysym == XK_ESCAPE {
-                    break SelectionOutcome::Cancelled;
+                Event::ClientMessage(e)
+                    if e.window == res.win
+                        && e.type_ == x11.atom_wm_protocols
+                        && e.data.as_data32()[0] == x11.atom_wm_delete =>
+                {
+                    break 'main SelectionOutcome::Cancelled;
                 }
-            }
-            Event::ButtonPress(ButtonPressEvent {
-                detail,
-                event_x,
-                event_y,
-                ..
-            }) => {
-                x11.focus(res.win);
-                match detail {
-                    1 => {
-                        drag_start = Some((event_x as i32, event_y as i32));
-                    }
-                    3 => break SelectionOutcome::Cancelled,
-                    _ => {}
+                Event::MapNotify(e) if e.window == res.win => {
+                    x11.focus(res.win);
                 }
-            }
-            Event::MotionNotify(MotionNotifyEvent {
-                event_x, event_y, ..
-            }) => {
-                if let Some((sx, sy)) = drag_start {
-                    let new_rect = normalize_rect(
-                        sx,
-                        sy,
-                        event_x as i32,
-                        event_y as i32,
-                        x11.width as i32,
-                        x11.height as i32,
-                    );
-                    if cur_rect.as_ref() != Some(&new_rect) {
-                        let old_exp = cur_rect
-                            .map(|old| expand_rect(old, pad, x11.width as i32, x11.height as i32));
-                        if let Some(old) = old_exp {
-                            restore_dim_region(x11, &res, &dim, old)?;
-                        }
-                        if new_rect.w > 0 && new_rect.h > 0 {
-                            x11.blit_rgba_region(
-                                res.back,
-                                res.gc,
-                                display,
-                                new_rect.x as u32,
-                                new_rect.y as u32,
-                                new_rect.w as u32,
-                                new_rect.h as u32,
-                                new_rect.x,
-                                new_rect.y,
-                            )?;
-                            draw_border(x11, &res, new_rect, [0x60, 0xa5, 0xfa]);
-                        }
-                        blit_hint(x11, &res, &hint);
-                        let mut dirty =
-                            expand_rect(new_rect, pad, x11.width as i32, x11.height as i32);
-                        if let Some(old) = old_exp {
-                            dirty = union_rect(dirty, old);
-                        }
-                        dirty = union_rect(dirty, hint_rect);
-                        x11.copy_back_to_window(&res, dirty);
-                        x11.flush();
-                        cur_rect = Some(new_rect);
-                    }
-                }
-            }
-            Event::ButtonRelease(ButtonReleaseEvent {
-                detail,
-                event_x,
-                event_y,
-                ..
-            }) => {
-                if detail == 1 {
-                    if let Some((sx, sy)) = drag_start.take() {
-                        let ex = event_x as i32;
-                        let ey = event_y as i32;
-                        let dx = (ex - sx).abs();
-                        let dy = (ey - sy).abs();
-                        if dx < 4 || dy < 4 {
-                            // Tiny click: reset selection, keep waiting.
-                            if let Some(old) = cur_rect.take() {
-                                let old_exp =
-                                    expand_rect(old, pad, x11.width as i32, x11.height as i32);
-                                restore_dim_region(x11, &res, &dim, old_exp)?;
-                                blit_hint(x11, &res, &hint);
-                                let dirty = union_rect(old_exp, hint_rect);
-                                x11.copy_back_to_window(&res, dirty);
-                                x11.flush();
-                            }
-                            continue;
-                        }
-                        let rect =
-                            normalize_rect(sx, sy, ex, ey, x11.width as i32, x11.height as i32);
-                        let (ix, iy, iw, ih) = map_selection_to_image(
-                            rect.x,
-                            rect.y,
-                            rect.w,
-                            rect.h,
-                            win_w,
-                            win_h,
-                            source.width,
-                            source.height,
+                Event::KeyPress(KeyPressEvent { detail, state, .. }) => {
+                    let xkb = x11.key_state();
+                    let ks = KeyState {
+                        shift: xkb.shift || (u16::from(state) & 1) != 0,
+                        caps: xkb.caps || (u16::from(state) & 2) != 0,
+                        ctrl: xkb.ctrl || (u16::from(state) & 4) != 0,
+                        group: xkb.group,
+                        alt: xkb.alt || (u16::from(state) & 8) != 0,
+                        super_key: xkb.super_key || (u16::from(state) & 64) != 0,
+                    };
+                    let keysym = keymap.keysym_with(detail, ks);
+                    if debug_keys {
+                        eprintln!(
+                            "S2C_DEBUG_KEYS selection keycode={} state={:#x} shift={} caps={} group={} keysym={:#x}",
+                            detail, u16::from(state), ks.shift, ks.caps, ks.group, keysym
                         );
-                        if iw >= 2 && ih >= 2 {
-                            let cropped = crop_rect(source, ix, iy, iw, ih);
-                            if cropped.width > 0 && cropped.height > 0 {
-                                break SelectionOutcome::Selected(cropped);
-                            }
+                    }
+                    if keysym == XK_ESCAPE {
+                        break 'main SelectionOutcome::Cancelled;
+                    }
+                }
+                Event::ButtonPress(ButtonPressEvent {
+                    detail,
+                    event_x,
+                    event_y,
+                    ..
+                }) => {
+                    x11.focus(res.win);
+                    match detail {
+                        1 => {
+                            drag_start = Some((event_x as i32, event_y as i32));
                         }
-                        // Degenerate selection: reset and stay in overlay.
-                        if let Some(old) = cur_rect.take() {
-                            let old_exp =
-                                expand_rect(old, pad, x11.width as i32, x11.height as i32);
-                            restore_dim_region(x11, &res, &dim, old_exp)?;
-                            blit_hint(x11, &res, &hint);
-                            let dirty = union_rect(old_exp, hint_rect);
-                            x11.copy_back_to_window(&res, dirty);
-                            x11.flush();
+                        3 => break 'main SelectionOutcome::Cancelled,
+                        _ => {}
+                    }
+                }
+                Event::MotionNotify(MotionNotifyEvent {
+                    event_x, event_y, ..
+                }) => {
+                    if drag_start.is_some() {
+                        pending_motion = Some((event_x as i32, event_y as i32));
+                    }
+                }
+                Event::ButtonRelease(ButtonReleaseEvent {
+                    detail,
+                    event_x,
+                    event_y,
+                    ..
+                }) => {
+                    if detail == 1 {
+                        if let Some((sx, sy)) = drag_start.take() {
+                            pending_motion = None;
+                            let ex = event_x as i32;
+                            let ey = event_y as i32;
+                            let dx = (ex - sx).abs();
+                            let dy = (ey - sy).abs();
+                            if dx < 4 || dy < 4 {
+                                // Tiny click: reset selection, keep waiting.
+                                reset_selection = true;
+                                continue;
+                            }
+                            let rect =
+                                normalize_rect(sx, sy, ex, ey, x11.width as i32, x11.height as i32);
+                            let (ix, iy, iw, ih) = map_selection_to_image(
+                                rect.x,
+                                rect.y,
+                                rect.w,
+                                rect.h,
+                                win_w,
+                                win_h,
+                                source.width,
+                                source.height,
+                            );
+                            if iw >= 2 && ih >= 2 {
+                                let cropped = crop_rect(source, ix, iy, iw, ih);
+                                if cropped.width > 0 && cropped.height > 0 {
+                                    break 'main SelectionOutcome::Selected(cropped);
+                                }
+                            }
+                            // Degenerate selection: reset and stay in overlay.
+                            reset_selection = true;
                         }
                     }
                 }
+                Event::Error(e) => eprintln!("X11 error (selection): {e:?}"),
+                _ => {}
             }
-            Event::Error(e) => eprintln!("X11 error (selection): {e:?}"),
-            _ => {}
+        }
+        if reset_selection {
+            paint_selection_rect(
+                x11,
+                &res,
+                &dim,
+                display,
+                &hint,
+                pad,
+                hint_rect,
+                &mut cur_rect,
+                None,
+            )?;
+        } else if let Some((mx, my)) = pending_motion {
+            if let Some((sx, sy)) = drag_start {
+                let new_rect = normalize_rect(sx, sy, mx, my, x11.width as i32, x11.height as i32);
+                paint_selection_rect(
+                    x11,
+                    &res,
+                    &dim,
+                    display,
+                    &hint,
+                    pad,
+                    hint_rect,
+                    &mut cur_rect,
+                    Some(new_rect),
+                )?;
+            }
         }
     };
 

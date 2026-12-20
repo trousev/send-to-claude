@@ -52,6 +52,7 @@ pub struct X11 {
     pub atom_motif_wm_hints: Atom,
     xkb_ok: bool,
     clipboard: RefCell<Option<ClipboardState>>,
+    blit_buf: RefCell<Vec<u8>>,
 }
 
 struct ClipboardState {
@@ -246,6 +247,7 @@ impl X11 {
             atom_motif_wm_hints,
             xkb_ok,
             clipboard: RefCell::new(None),
+            blit_buf: RefCell::new(Vec::new()),
         })
     }
 
@@ -556,6 +558,43 @@ impl X11 {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
+        let expected = img.width as usize * img.height as usize * 4;
+        if img.pixels.len() < expected {
+            return Err(format!(
+                "image buffer is too small: expected at least {expected} bytes, got {}",
+                img.pixels.len()
+            ));
+        }
+        self.blit_pixels_region(
+            drawable,
+            gc,
+            &img.pixels,
+            img.width,
+            img.height,
+            src_x,
+            src_y,
+            region_w,
+            region_h,
+            dst_x,
+            dst_y,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_pixels_region(
+        &self,
+        drawable: u32,
+        gc: Gcontext,
+        pixels: &[u8],
+        img_w: u32,
+        img_h: u32,
+        src_x: u32,
+        src_y: u32,
+        region_w: u32,
+        region_h: u32,
+        dst_x: i32,
+        dst_y: i32,
+    ) -> Result<(), String> {
         if region_w == 0 || region_h == 0 {
             return Ok(());
         }
@@ -573,37 +612,36 @@ impl X11 {
                 "blit destination ({dst_x},{dst_y}) is out of X11 range"
             ));
         }
-        check_blit_bounds(img.width, img.height, src_x, src_y, region_w, region_h)?;
-        let expected = img.width as usize * img.height as usize * 4;
-        if img.pixels.len() < expected {
-            return Err(format!(
-                "image buffer is too small: expected at least {expected} bytes, got {}",
-                img.pixels.len()
-            ));
-        }
+        check_blit_bounds(img_w, img_h, src_x, src_y, region_w, region_h)?;
         let max_request = self.conn.maximum_request_bytes().saturating_sub(1024);
         if max_request < 4096 {
             return Err("X11 maximum request size is too small".into());
         }
         let rows_per_strip = rows_per_strip(region_w, region_h, max_request)?;
         let row_bytes = region_w as usize * 4;
-        let mut buf = vec![0u8; row_bytes * rows_per_strip];
+        let needed = row_bytes * rows_per_strip;
+        let mut buf_guard = self.blit_buf.borrow_mut();
+        if buf_guard.len() < needed {
+            buf_guard.resize(needed, 0);
+        }
         let mut y = 0u32;
         while y < region_h {
             let rows = (region_h - y).min(rows_per_strip as u32);
             let bytes = row_bytes * rows as usize;
-            let dst = &mut buf[..bytes];
-            for ry in 0..rows {
-                let sy = src_y + y + ry;
-                let src_start = ((sy as usize * img.width as usize) + src_x as usize) * 4;
-                let src = &img.pixels[src_start..src_start + row_bytes];
-                let out_start = ry as usize * row_bytes;
-                let out = &mut dst[out_start..out_start + row_bytes];
-                for (sp, dp) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-                    dp[0] = sp[2];
-                    dp[1] = sp[1];
-                    dp[2] = sp[0];
-                    dp[3] = 0;
+            {
+                let dst = &mut buf_guard[..bytes];
+                for ry in 0..rows {
+                    let sy = src_y + y + ry;
+                    let src_start = ((sy as usize * img_w as usize) + src_x as usize) * 4;
+                    let src = &pixels[src_start..src_start + row_bytes];
+                    let out_start = ry as usize * row_bytes;
+                    let out = &mut dst[out_start..out_start + row_bytes];
+                    for (sp, dp) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                        dp[3] = 0;
+                    }
                 }
             }
             self.conn
@@ -617,12 +655,49 @@ impl X11 {
                     (dst_y + y as i32) as i16,
                     0,
                     self.depth,
-                    dst,
+                    &buf_guard[..bytes],
                 )
                 .map_err(|e| format!("put_image failed: {e}"))?;
             y += rows;
         }
         Ok(())
+    }
+
+    /// Upload a rectangular region of the canvas into a drawable (normally
+    /// the hidden backing pixmap), borrowing the canvas pixels directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_canvas_region(
+        &self,
+        drawable: u32,
+        gc: Gcontext,
+        canvas: &Canvas,
+        src_x: u32,
+        src_y: u32,
+        region_w: u32,
+        region_h: u32,
+        dst_x: i32,
+        dst_y: i32,
+    ) -> Result<(), String> {
+        let expected = canvas.width as usize * canvas.height as usize * 4;
+        if canvas.pixels.len() < expected {
+            return Err(format!(
+                "canvas buffer is too small: expected at least {expected} bytes, got {}",
+                canvas.pixels.len()
+            ));
+        }
+        self.blit_pixels_region(
+            drawable,
+            gc,
+            &canvas.pixels,
+            canvas.width,
+            canvas.height,
+            src_x,
+            src_y,
+            region_w,
+            region_h,
+            dst_x,
+            dst_y,
+        )
     }
 
     /// Upload the full canvas into the hidden backing pixmap.
@@ -633,21 +708,44 @@ impl X11 {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
-        let img = RgbaImage {
-            width: canvas.width,
-            height: canvas.height,
-            pixels: canvas.pixels.clone(),
-        };
-        self.blit_rgba_region(
+        self.blit_canvas_region(
             res.back,
             res.gc,
-            &img,
+            canvas,
             0,
             0,
             canvas.width,
             canvas.height,
             dst_x,
             dst_y,
+        )
+    }
+
+    /// Upload only a canvas region into the backing pixmap at the same
+    /// coordinates (used by dirty-region form redraws).
+    pub fn blit_canvas_to_back(
+        &self,
+        res: &WindowRes,
+        canvas: &Canvas,
+        rect: Rect,
+    ) -> Result<(), String> {
+        let x0 = rect.x.max(0);
+        let y0 = rect.y.max(0);
+        let x1 = (rect.x + rect.w).min(canvas.width as i32);
+        let y1 = (rect.y + rect.h).min(canvas.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        self.blit_canvas_region(
+            res.back,
+            res.gc,
+            canvas,
+            x0 as u32,
+            y0 as u32,
+            (x1 - x0) as u32,
+            (y1 - y0) as u32,
+            x0,
+            y0,
         )
     }
 

@@ -413,6 +413,45 @@ pub fn nearest_boundary<F: Fn(&str) -> f32>(text: &str, x: f32, measure: &F) -> 
     best
 }
 
+/// O(n) equivalent of `nearest_boundary` using per-character advances.
+/// Font drawing advances glyph-by-glyph, so cumulative advances match rendered
+/// positions and avoid re-measuring every prefix (O(n^2)).
+pub fn nearest_boundary_advances<F: Fn(char) -> f32>(text: &str, x: f32, advance: &F) -> usize {
+    let mut best = 0usize;
+    let mut best_dist = (0.0 - x).abs();
+    let mut cursor_x = 0.0f32;
+    for (idx, ch) in text.char_indices() {
+        cursor_x += advance(ch);
+        let d = (cursor_x - x).abs();
+        if d < best_dist {
+            best_dist = d;
+            best = idx + ch.len_utf8();
+        }
+    }
+    best
+}
+
+/// Cumulative advance width of `text` using per-character advances.
+pub fn advance_width<F: Fn(char) -> f32>(text: &str, advance: &F) -> f32 {
+    text.chars().map(advance).sum()
+}
+
+/// Collapse consecutive items matching `is_coalesced` to the last item in each
+/// run, preserving the order of all other events.
+pub fn coalesce_consecutive<T>(batch: Vec<T>, is_coalesced: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut events: Vec<T> = Vec::with_capacity(batch.len());
+    for ev in batch {
+        if is_coalesced(&ev) && events.last().is_some_and(&is_coalesced) {
+            if let Some(last) = events.last_mut() {
+                *last = ev;
+            }
+        } else {
+            events.push(ev);
+        }
+    }
+    events
+}
+
 /// Word range containing `idx` (or immediately preceding it). Returns None
 /// when the click is not on/adjacent to a word character.
 pub fn word_range_at(text: &str, idx: usize) -> Option<(usize, usize)> {
@@ -968,6 +1007,87 @@ pub fn wrap_lines<F: Fn(&str) -> f32>(text: &str, max_width: f32, measure: &F) -
     lines
 }
 
+/// O(n) soft-wrap using per-character advances. Produces the same byte-range
+/// lines as `wrap_lines` when advances are additive (as in `Fonts::measure`).
+pub fn wrap_lines_advances<F: Fn(char) -> f32>(
+    text: &str,
+    max_width: f32,
+    advance: &F,
+) -> Vec<WrapLine> {
+    let mut lines = Vec::new();
+    let mut para_start = 0usize;
+    for para in text.split('\n') {
+        let para_end = para_start + para.len();
+        if para.is_empty() || max_width <= 0.0 {
+            lines.push(WrapLine {
+                start: para_start,
+                end: para_end,
+            });
+            para_start = para_end + 1;
+            continue;
+        }
+        let chars: Vec<(usize, char)> = para.char_indices().collect();
+        let n = chars.len();
+        let mut prefix = Vec::with_capacity(n + 1);
+        prefix.push(0.0f32);
+        for &(_, ch) in &chars {
+            let prev = *prefix.last().unwrap_or(&0.0);
+            prefix.push(prev + advance(ch));
+        }
+        let mut line_start_ci = 0usize;
+        let mut line_start_byte = para_start;
+        let mut last_space: Option<(usize, usize)> = None;
+        for ci in 0..n {
+            let (rel, ch) = chars[ci];
+            let abs = para_start + rel;
+            let next = abs + ch.len_utf8();
+            if prefix[ci + 1] - prefix[line_start_ci] > max_width {
+                if let Some((sp_i, sp_next)) = last_space {
+                    let sp_abs = para_start + chars[sp_i].0;
+                    if sp_abs > line_start_byte {
+                        lines.push(WrapLine {
+                            start: line_start_byte,
+                            end: sp_abs,
+                        });
+                        line_start_ci = sp_next;
+                        line_start_byte = if sp_next < n {
+                            para_start + chars[sp_next].0
+                        } else {
+                            para_end
+                        };
+                        last_space = None;
+                    }
+                }
+                if abs > line_start_byte && prefix[ci + 1] - prefix[line_start_ci] > max_width {
+                    lines.push(WrapLine {
+                        start: line_start_byte,
+                        end: abs,
+                    });
+                    if ch == ' ' {
+                        line_start_ci = ci + 1;
+                        line_start_byte = next;
+                    } else {
+                        line_start_ci = ci;
+                        line_start_byte = abs;
+                    }
+                    last_space = None;
+                    continue;
+                }
+            }
+            if ch == ' ' {
+                last_space = Some((ci, ci + 1));
+            }
+        }
+        let end = para_end.max(line_start_byte);
+        lines.push(WrapLine {
+            start: line_start_byte,
+            end,
+        });
+        para_start = para_end + 1;
+    }
+    lines
+}
+
 /// Index of the wrapped line containing `cursor` (cursor at the end of a
 /// line stays on that line; gap positions map to the following line).
 pub fn wrap_line_index(lines: &[WrapLine], cursor: usize) -> usize {
@@ -1315,6 +1435,48 @@ mod tests {
         assert_eq!(nearest_boundary("abcdef", 6.0, &measure), 1);
         assert_eq!(nearest_boundary("abcdef", 29.0, &measure), 3);
         assert_eq!(nearest_boundary("abcdef", 100.0, &measure), 6);
+    }
+
+    #[test]
+    fn coalesce_preserves_non_motion_order() {
+        let is_motion = |v: &u32| *v >= 100;
+        let out = coalesce_consecutive(vec![1, 100, 101, 102, 2, 3, 200, 201, 4], is_motion);
+        assert_eq!(out, vec![1, 102, 2, 3, 201, 4]);
+        assert_eq!(coalesce_consecutive(vec![100, 101], is_motion), vec![101]);
+        assert_eq!(coalesce_consecutive(Vec::<u32>::new(), is_motion), vec![]);
+    }
+
+    #[test]
+    fn fast_measure_helpers_match_quadratic_versions() {
+        let measure = |s: &str| s.chars().count() as f32 * 10.0;
+        let advance = |_ch: char| 10.0f32;
+        for sample in ["abcdef", "привет мир", "a  b   c", "", "abc\ndef"] {
+            for x in [-100.0, -5.0, 0.0, 4.0, 6.0, 25.0, 29.0, 60.0, 200.0] {
+                assert_eq!(
+                    nearest_boundary_advances(sample, x, &advance),
+                    nearest_boundary(sample, x, &measure),
+                    "sample={sample:?} x={x}"
+                );
+            }
+        }
+        let samples = [
+            "abcdef ghijkl",
+            "one\n\ntwo",
+            "aaa bbb ccc ddd eee fff ggg",
+            "  leading and   multiple   spaces  ",
+            "привет мир тест длинная строка",
+            "a\n\n\nb c",
+            "supercalifragilistic",
+        ];
+        for text in samples {
+            for width in [0.0, 20.0, 45.0, 60.0, 100.0, 1000.0] {
+                assert_eq!(
+                    wrap_lines_advances(text, width, &advance),
+                    wrap_lines(text, width, &measure),
+                    "text={text:?} width={width}"
+                );
+            }
+        }
     }
 
     #[test]

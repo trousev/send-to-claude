@@ -1,5 +1,7 @@
 //! Software framebuffer and ab_glyph text rendering.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,11 +47,99 @@ impl Rect {
             h: (self.h - 2 * d).max(0),
         }
     }
+
+    pub fn intersects(&self, other: Rect) -> bool {
+        self.w > 0
+            && self.h > 0
+            && other.w > 0
+            && other.h > 0
+            && self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
+    }
+
+    pub fn union(&self, other: Rect) -> Rect {
+        if self.w <= 0 || self.h <= 0 {
+            return other;
+        }
+        if other.w <= 0 || other.h <= 0 {
+            return *self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = (self.x + self.w).max(other.x + other.w);
+        let y1 = (self.y + self.h).max(other.y + other.h);
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphKey {
+    bold: bool,
+    size_bits: u32,
+    ch: char,
+    frac_x: u8,
+    frac_y: u8,
+}
+
+struct RasterGlyph {
+    min_x: i32,
+    min_y: i32,
+    width: i32,
+    height: i32,
+    coverage: Vec<u8>,
 }
 
 pub struct Fonts {
     regular: FontArc,
     bold: FontArc,
+    glyph_cache: RefCell<HashMap<GlyphKey, RasterGlyph>>,
+}
+
+fn quantize_frac(v: f32) -> (i32, u8) {
+    let floor = v.floor();
+    let mut q = ((v - floor) * 16.0 + 0.5).floor() as i32;
+    let mut whole = floor as i32;
+    if q >= 16 {
+        q -= 16;
+        whole += 1;
+    } else if q < 0 {
+        q = 0;
+    }
+    (whole, q as u8)
+}
+
+fn blend_raster(
+    canvas: &mut Canvas,
+    glyph: &RasterGlyph,
+    origin_x: i32,
+    origin_y: i32,
+    color: Color,
+    clip: Option<Rect>,
+) {
+    if glyph.width <= 0 || glyph.height <= 0 {
+        return;
+    }
+    let base_x = origin_x + glyph.min_x;
+    let base_y = origin_y + glyph.min_y;
+    let w = glyph.width as usize;
+    for gy in 0..glyph.height {
+        let py = base_y + gy;
+        for gx in 0..glyph.width {
+            let cov = glyph.coverage[gy as usize * w + gx as usize];
+            if cov == 0 {
+                continue;
+            }
+            let px = base_x + gx;
+            if let Some(c) = clip {
+                if !c.contains(px as f32, py as f32) {
+                    continue;
+                }
+            }
+            canvas.blend_pixel(px, py, color, cov as f32 / 255.0);
+        }
+    }
 }
 
 impl Fonts {
@@ -62,7 +152,11 @@ impl Fonts {
         let bold = bold_path
             .and_then(|p| load_font(&p).ok())
             .unwrap_or_else(|| regular.clone());
-        Ok(Self { regular, bold })
+        Ok(Self {
+            regular,
+            bold,
+            glyph_cache: RefCell::new(HashMap::new()),
+        })
     }
 
     fn font(&self, bold: bool) -> &FontArc {
@@ -85,6 +179,12 @@ impl Fonts {
         w
     }
 
+    pub fn char_advance(&self, ch: char, size: f32, bold: bool) -> f32 {
+        let font = self.font(bold);
+        let scaled = font.as_scaled(PxScale::from(size));
+        scaled.h_advance(font.glyph_id(ch))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &self,
@@ -100,30 +200,69 @@ impl Fonts {
         let font = self.font(bold);
         let scale = PxScale::from(size);
         let scaled = font.as_scaled(scale);
+        let size_bits = size.to_bits();
         let mut pen_x = x;
         for ch in text.chars() {
             let id = font.glyph_id(ch);
             let advance = scaled.h_advance(id);
             if ch != ' ' {
-                let glyph = Glyph {
-                    id,
-                    scale,
-                    position: ab_glyph::point(pen_x, baseline),
+                let (origin_x, frac_x) = quantize_frac(pen_x);
+                let (origin_y, frac_y) = quantize_frac(baseline);
+                let key = GlyphKey {
+                    bold,
+                    size_bits,
+                    ch,
+                    frac_x,
+                    frac_y,
                 };
-                if let Some(outlined) = font.outline_glyph(glyph) {
-                    let bounds = outlined.px_bounds();
-                    let ox = bounds.min.x as i32;
-                    let oy = bounds.min.y as i32;
-                    outlined.draw(|gx, gy, coverage| {
-                        let px = ox + gx as i32;
-                        let py = oy + gy as i32;
-                        if let Some(c) = clip {
-                            if !c.contains(px as f32, py as f32) {
-                                return;
+                let cache = self.glyph_cache.borrow();
+                if let Some(cached) = cache.get(&key) {
+                    blend_raster(canvas, cached, origin_x, origin_y, color, clip);
+                    drop(cache);
+                } else {
+                    drop(cache);
+                    let glyph = Glyph {
+                        id,
+                        scale,
+                        position: ab_glyph::point(frac_x as f32 / 16.0, frac_y as f32 / 16.0),
+                    };
+                    let raster = if let Some(outlined) = font.outline_glyph(glyph) {
+                        let bounds = outlined.px_bounds();
+                        let min_x = bounds.min.x.floor() as i32;
+                        let min_y = bounds.min.y.floor() as i32;
+                        let max_x = bounds.max.x.ceil() as i32;
+                        let max_y = bounds.max.y.ceil() as i32;
+                        let width = (max_x - min_x).max(0);
+                        let height = (max_y - min_y).max(0);
+                        let mut coverage = vec![0u8; width as usize * height as usize];
+                        outlined.draw(|gx, gy, c| {
+                            if gx < width as u32 && gy < height as u32 {
+                                let idx = gy as usize * width as usize + gx as usize;
+                                coverage[idx] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
                             }
+                        });
+                        RasterGlyph {
+                            min_x,
+                            min_y,
+                            width,
+                            height,
+                            coverage,
                         }
-                        canvas.blend_pixel(px, py, color, coverage);
-                    });
+                    } else {
+                        RasterGlyph {
+                            min_x: 0,
+                            min_y: 0,
+                            width: 0,
+                            height: 0,
+                            coverage: Vec::new(),
+                        }
+                    };
+                    blend_raster(canvas, &raster, origin_x, origin_y, color, clip);
+                    let mut cache = self.glyph_cache.borrow_mut();
+                    if cache.len() >= 8192 {
+                        cache.clear();
+                    }
+                    cache.insert(key, raster);
                 }
             }
             pen_x += advance;
