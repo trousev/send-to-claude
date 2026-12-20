@@ -103,8 +103,11 @@ pub fn capture_screen() -> Result<RgbaImage, String> {
     ) {
         Ok(r) => r,
         Err(e) => {
+            // Do not join the reader here: the iterator may still be blocked
+            // waiting for D-Bus traffic; closing the connection and detaching
+            // the thread avoids a hang on portal failures.
             let _ = conn.close();
-            let _ = reader.join();
+            drop(reader);
             return Err(format!("portal Screenshot call failed: {e}"));
         }
     };
@@ -113,13 +116,13 @@ pub fn capture_screen() -> Result<RgbaImage, String> {
         Ok(v) => v,
         Err(e) => {
             let _ = conn.close();
-            let _ = reader.join();
+            drop(reader);
             return Err(format!("failed to decode portal reply: {e}"));
         }
     };
     if reply_path.0.as_str() != request_path {
         let _ = conn.close();
-        let _ = reader.join();
+        drop(reader);
         return Err(format!(
             "unexpected portal request path: got {}, expected {request_path}",
             reply_path.0.as_str()
@@ -128,18 +131,24 @@ pub fn capture_screen() -> Result<RgbaImage, String> {
 
     let response = rx.recv_timeout(PORTAL_TIMEOUT);
     let _ = conn.close();
-    let _ = reader.join();
-
     let (code, mut results) = match response {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return Err(e),
+        Ok(v) => {
+            // The reader returns right after sending its result, so joining is
+            // bounded once a message (or error) has arrived.
+            let _ = reader.join();
+            v?
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            // The reader thread may be blocked inside the message iterator;
+            // detach it instead of joining so timeout always returns promptly.
+            drop(reader);
             return Err(format!(
                 "timed out after {}s waiting for the screenshot portal",
                 PORTAL_TIMEOUT.as_secs()
             ));
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = reader.join();
             return Err("screenshot portal response channel disconnected".into());
         }
     };

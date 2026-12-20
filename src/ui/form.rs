@@ -1,5 +1,6 @@
 //! Form window: preview, project/folder, worktree, prompt, agent, template.
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::Event;
 
-use send_to_claude::config::Config;
+use send_to_claude::config::{validate_project_name, Config};
 use send_to_claude::image::{save_shot, scale_bilinear, RgbaImage};
 use send_to_claude::template::{expand_template, launch, render_prompt, LaunchContext};
 use send_to_claude::worktree::{create_worktree, default_branch, validate_branch, worktree_path};
@@ -133,11 +134,11 @@ impl Layout {
         let template_hint = r(584.0, 756.0, 964.0, 44.0);
         let cancel_btn = r(1196.0, 832.0, 160.0, 52.0);
         let start_btn = r(1372.0, 832.0, 200.0, 52.0);
-        let status_rect = r(28.0, 824.0, 1140.0, 60.0);
-        let dir_panel = r(330.0, 72.0, 940.0, 756.0);
-        let dir_list = r(354.0, 158.0, 892.0, 574.0);
-        let dir_select_btn = r(1026.0, 752.0, 220.0, 48.0);
-        let dir_cancel_btn = r(850.0, 752.0, 160.0, 48.0);
+        let status_rect = r(28.0, 820.0, 1140.0, 72.0);
+        let dir_panel = r(300.0, 56.0, 1000.0, 788.0);
+        let dir_list = r(324.0, 132.0, 952.0, 630.0);
+        let dir_select_btn = r(1036.0, 772.0, 220.0, 48.0);
+        let dir_cancel_btn = r(860.0, 772.0, 160.0, 48.0);
         Self {
             scale,
             win_w,
@@ -244,8 +245,9 @@ impl DirPicker {
             Ok(entries) => {
                 let mut dirs: Vec<String> = Vec::new();
                 for entry in entries.flatten() {
-                    let Ok(ft) = entry.file_type() else { continue };
-                    if !ft.is_dir() {
+                    let path = entry.path();
+                    // Follow symlinks via metadata so symlinked directories appear.
+                    if !fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
                         continue;
                     }
                     let name = entry.file_name().to_string_lossy().into_owned();
@@ -722,6 +724,37 @@ fn draw_button(
     draw_centered(canvas, fonts, rect, label, 16.0 * s, color, true);
 }
 
+fn fit_with_ellipsis(fonts: &Fonts, text: &str, size: f32, max_w: f32) -> String {
+    let ellipsis = "…";
+    let ell_w = fonts.measure(ellipsis, size, false);
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        if fonts.measure(&candidate, size, false) + ell_w > max_w {
+            break;
+        }
+        out = candidate;
+    }
+    out.push('…');
+    out
+}
+
+fn status_lines(fonts: &Fonts, msg: &str, size: f32, width: f32, max_lines: usize) -> Vec<String> {
+    let wrapped = prompt_wrap(fonts, msg, size, width);
+    let mut out = Vec::new();
+    let total = wrapped.len();
+    for (i, line) in wrapped.iter().take(max_lines).enumerate() {
+        let text = &msg[line.start..line.end];
+        if (i + 1 == max_lines && total > max_lines) || fonts.measure(text, size, false) > width {
+            out.push(fit_with_ellipsis(fonts, text, size, width));
+        } else {
+            out.push(text.to_string());
+        }
+    }
+    out
+}
+
 fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Config) {
     let s = view.scale;
     let l = &view.layout;
@@ -857,7 +890,8 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
         MUTED,
     );
 
-    let hov = |w: Widget| state.hover == Hover::Widget(w);
+    let popup_open = state.dir_picker.is_some() || state.dropdown.is_some();
+    let hov = |w: Widget| !popup_open && state.hover == Hover::Widget(w);
     draw_single_line(
         canvas,
         fonts,
@@ -992,12 +1026,11 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
         Some(l.template_hint),
     );
 
-    // Status / error line.
+    // Status / error area: three lines (with descenders), clipped with ellipsis.
     if let Some((msg, is_error)) = &state.message {
-        let lines = prompt_wrap(fonts, msg, 14.5 * s, l.status_rect.w as f32);
+        let lines = status_lines(fonts, msg, 14.5 * s, l.status_rect.w as f32, 3);
         let color = if *is_error { ERROR } else { INFO };
-        for (i, line) in lines.iter().take(3).enumerate() {
-            let text = &msg[line.start..line.end];
+        for (i, text) in lines.iter().enumerate() {
             if text.is_empty() {
                 continue;
             }
@@ -1005,7 +1038,7 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
                 canvas,
                 text,
                 l.status_rect.x as f32,
-                l.status_rect.y as f32 + (18.0 + i as f32 * 20.0) * s,
+                l.status_rect.y as f32 + (17.0 + i as f32 * 20.0) * s,
                 14.5 * s,
                 color,
                 false,
@@ -1034,10 +1067,14 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
         s,
     );
 
-    // Popups.
+    // Popups: translucent full-window scrim first so background fields do
+    // not compete with the modal panel/list.
+    let full = Rect::new(0, 0, canvas.width as i32, canvas.height as i32);
     if let Some(dp) = &state.dir_picker {
+        canvas.fill_rect(full, [5, 6, 10, 185]);
         draw_dir_picker(canvas, view, state, dp);
     } else if let Some(dd) = &state.dropdown {
+        canvas.fill_rect(full, [5, 6, 10, 90]);
         draw_dropdown(canvas, view, state, dd, config);
     }
 }
@@ -1190,6 +1227,36 @@ fn dir_visible_rows(layout: &Layout) -> usize {
     ((layout.dir_list.h - (8.0 * layout.scale) as i32) / row_h).max(1) as usize
 }
 
+fn dir_row_at(
+    inner: Rect,
+    row_h: i32,
+    visible: usize,
+    scroll: usize,
+    total: usize,
+    mx: i32,
+    my: i32,
+) -> Option<usize> {
+    if row_h <= 0
+        || visible == 0
+        || mx < inner.x
+        || mx >= inner.x + inner.w
+        || my < inner.y
+        || my >= inner.y + inner.h
+    {
+        return None;
+    }
+    let rel = (my - inner.y) / row_h;
+    if rel < 0 || rel as usize >= visible {
+        return None;
+    }
+    let idx = scroll + rel as usize;
+    if idx < total {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 fn draw_dir_picker(canvas: &mut Canvas, view: &View, state: &FormState, dp: &DirPicker) {
     let s = view.scale;
     let fonts = view.fonts;
@@ -1209,7 +1276,7 @@ fn draw_dir_picker(canvas: &mut Canvas, view: &View, state: &FormState, dp: &Dir
         fonts,
         "Выберите папку",
         l.dir_panel.x + (24.0 * s) as i32,
-        (112.0 * s) as i32,
+        l.dir_panel.y + (42.0 * s) as i32,
         18.0 * s,
         TEXT,
     );
@@ -1217,13 +1284,13 @@ fn draw_dir_picker(canvas: &mut Canvas, view: &View, state: &FormState, dp: &Dir
         canvas,
         &dp.current.display().to_string(),
         (l.dir_panel.x + (24.0 * s) as i32) as f32,
-        140.0 * s,
+        l.dir_panel.y as f32 + 70.0 * s,
         13.0 * s,
         MUTED,
         false,
         Some(Rect::new(
             l.dir_panel.x + (24.0 * s) as i32,
-            (120.0 * s) as i32,
+            l.dir_panel.y + (50.0 * s) as i32,
             l.dir_panel.w - (48.0 * s) as i32,
             (30.0 * s) as i32,
         )),
@@ -1477,6 +1544,11 @@ fn attempt_start(
         state.project.set_text(project.clone());
         state.auto_project = true;
     }
+    if let Err(e) = validate_project_name(&project) {
+        state.set_message_error(format!("Некорректное имя проекта: {e}"));
+        redraw(x11, res, canvas, view, state, config)?;
+        return Ok(StartResult::Stay);
+    }
     let agent = state.agent.text().trim().to_string();
     if agent.is_empty() {
         state.set_message_error("Укажите команду агента.");
@@ -1500,16 +1572,6 @@ fn attempt_start(
         branch = default_branch();
     }
 
-    let image_path = match save_shot(cropped) {
-        Ok(p) => p,
-        Err(e) => {
-            state.set_message_error(format!("Не удалось сохранить скриншот: {e}"));
-            redraw(x11, res, canvas, view, state, config)?;
-            return Ok(StartResult::Stay);
-        }
-    };
-    let image_str = image_path.display().to_string();
-
     let mut effective_worktree = folder.clone();
     if state.worktree {
         let wt_path = worktree_path(&folder_path, &config.worktree_pattern, &branch, &project);
@@ -1527,6 +1589,16 @@ fn attempt_start(
             }
         }
     }
+
+    let image_path = match save_shot(cropped) {
+        Ok(p) => p,
+        Err(e) => {
+            state.set_message_error(format!("Не удалось сохранить скриншот: {e}"));
+            redraw(x11, res, canvas, view, state, config)?;
+            return Ok(StartResult::Stay);
+        }
+    };
+    let image_str = image_path.display().to_string();
 
     let prompt = render_prompt(state.prompt.text(), &image_str);
     let ctx = LaunchContext {
@@ -1648,10 +1720,10 @@ pub fn run_form(
     let mut canvas = Canvas::new(win_w as u32, win_h as u32, BG);
     redraw(x11, &res, &mut canvas, &view, &state, &config)?;
 
-    let mut pending: Vec<Event> = Vec::new();
+    let mut pending: VecDeque<Event> = VecDeque::new();
 
     let outcome = loop {
-        let ev = if let Some(e) = pending.pop() {
+        let ev = if let Some(e) = pending.pop_front() {
             e
         } else {
             match x11.conn.wait_for_event() {
@@ -1800,12 +1872,17 @@ pub fn run_form(
                         if ctrl && (keysym == 0x76 || keysym == 0x56) {
                             if let Some(text) = x11.request_clipboard(res.win, &mut pending) {
                                 if let Some(f) = state.focus {
-                                    let allow_nl = f == Field::Prompt;
-                                    state.field_mut(f).insert_text(&text, allow_nl);
-                                    if f == Field::Prompt {
-                                        ensure_prompt_cursor_visible(&mut state, &view);
+                                    if !(f == Field::Branch && !state.worktree) {
+                                        let allow_nl = f == Field::Prompt;
+                                        state.field_mut(f).insert_text(&text, allow_nl);
+                                        if f == Field::Project {
+                                            state.auto_project = false;
+                                        }
+                                        if f == Field::Prompt {
+                                            ensure_prompt_cursor_visible(&mut state, &view);
+                                        }
+                                        need_redraw = true;
                                     }
-                                    need_redraw = true;
                                 }
                             }
                         } else if !ctrl {
@@ -1898,16 +1975,14 @@ pub fn run_form(
                                 let visible = dir_visible_rows(l);
                                 let max_scroll = dp.rows.len().saturating_sub(visible);
                                 let scroll = dp.scroll.min(max_scroll);
-                                let rel = (my - inner.y) / row_h;
-                                if rel >= 0 {
-                                    let idx = scroll + rel as usize;
-                                    if let Some(row) = dp.rows.get(idx) {
-                                        let path = row.path.clone();
-                                        if let Some(dpm) = state.dir_picker.as_mut() {
-                                            dpm.navigate(path);
-                                        }
-                                        state.hover = Hover::None;
+                                if let Some(idx) =
+                                    dir_row_at(inner, row_h, visible, scroll, dp.rows.len(), mx, my)
+                                {
+                                    let path = dp.rows[idx].path.clone();
+                                    if let Some(dpm) = state.dir_picker.as_mut() {
+                                        dpm.navigate(path);
                                     }
+                                    state.hover = Hover::None;
                                 }
                             } else if !l.dir_panel.contains(mx as f32, my as f32) {
                                 state.dir_picker = None;
@@ -2075,16 +2150,9 @@ pub fn run_form(
                         let inner = l.dir_list.inset((6.0 * view.scale) as i32);
                         let visible = dir_visible_rows(l);
                         let scroll = dp.scroll.min(dp.rows.len().saturating_sub(visible));
-                        let rel = (my - inner.y) / row_h;
-                        if rel >= 0 {
-                            let idx = scroll + rel as usize;
-                            if idx < dp.rows.len() {
-                                Hover::DirRow(idx)
-                            } else {
-                                Hover::None
-                            }
-                        } else {
-                            Hover::None
+                        match dir_row_at(inner, row_h, visible, scroll, dp.rows.len(), mx, my) {
+                            Some(idx) => Hover::DirRow(idx),
+                            None => Hover::None,
                         }
                     } else {
                         Hover::None
@@ -2212,5 +2280,71 @@ mod tests {
             assert_eq!(expand_folder("~"), home);
         }
         assert_eq!(basename_of(Path::new("/a/b/proj")), "proj");
+    }
+
+    #[test]
+    fn dir_row_hit_bounds_ignore_padding_and_require_visible() {
+        let inner = Rect::new(10, 20, 100, 110);
+        let row_h = 40;
+        let visible = 2;
+        let total = 5;
+        // Padding above the first row is not a hit (previously integer
+        // division truncated a negative delta to row 0).
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 20, 19), None);
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 20, 20), Some(0));
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 20, 59), Some(0));
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 20, 60), Some(1));
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 20, 99), Some(1));
+        // Bottom padding / beyond visible rows is not a hit.
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 20, 100), None);
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 20, 129), None);
+        // Outside horizontally is not a hit.
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 9, 30), None);
+        assert_eq!(dir_row_at(inner, row_h, visible, 0, total, 110, 30), None);
+        // Scrolled view clamps to existing rows only.
+        assert_eq!(dir_row_at(inner, row_h, visible, 4, total, 20, 20), Some(4));
+        assert_eq!(dir_row_at(inner, row_h, visible, 4, total, 20, 60), None);
+    }
+
+    #[test]
+    fn dir_picker_lists_symlinked_directories() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir().join(format!("stc-dirpick-{}-{nanos}", std::process::id()));
+        let real = base.join("real");
+        let target = base.join("target-dir");
+        let file_target = base.join("target-file");
+        fs::create_dir_all(&real).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(&file_target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, real.join("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(&file_target, real.join("linked-file")).unwrap();
+        let picker = DirPicker::open(real);
+        let names: Vec<&str> = picker.rows.iter().map(|r| r.name.as_str()).collect();
+        assert!(names.contains(&"linked-dir"), "{names:?}");
+        assert!(!names.contains(&"linked-file"), "{names:?}");
+        assert!(names.contains(&".."), "{names:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn status_lines_are_bounded_and_ellipsized() {
+        let Ok(fonts) = Fonts::load() else {
+            return;
+        };
+        let msg = "git worktree add failed: fatal: a branch named 'send-test' already exists and something very long follows here\nline two\nline three\nline four";
+        let lines = status_lines(&fonts, msg, 14.5, 500.0, 3);
+        assert!(lines.len() <= 3);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[2].ends_with('…'), "{:?}", lines);
+        for line in &lines {
+            assert!(
+                fonts.measure(line, 14.5, false) <= 500.0 + 1.0,
+                "line too wide: {line:?}"
+            );
+        }
     }
 }

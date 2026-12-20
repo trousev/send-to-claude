@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::config::DEFAULT_WORKTREE_PATTERN;
 use crate::timeutil;
 
 /// Sanitize a branch name for use as a single path component.
@@ -17,6 +18,28 @@ pub fn sanitize_branch(branch: &str) -> String {
             c => c,
         })
         .collect()
+}
+
+/// Sanitize a project name for use as a single path component: path
+/// separators, control characters and `..` sequences are replaced so the
+/// placeholder cannot escape the pattern directory.
+pub fn sanitize_project(project: &str) -> String {
+    let mut s: String = project
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | ' ' | '\t' => '-',
+            c if c.is_control() => '-',
+            c => c,
+        })
+        .collect();
+    while s.contains("..") {
+        s = s.replace("..", "-");
+    }
+    if s.is_empty() || s == "." {
+        return "project".to_string();
+    }
+    s
 }
 
 /// Validate a branch name: non-empty, no whitespace, no `..`, not starting
@@ -89,14 +112,21 @@ fn expand_tilde(pattern: &str) -> PathBuf {
 /// Resolve a worktree path from `pattern`.
 ///
 /// Placeholders: `{repo}` (repository folder basename), `{branch}` (branch
-/// sanitized for paths), `{project}`. A leading `~` is expanded to `$HOME`.
-/// Relative patterns are resolved against the repository's parent directory.
+/// sanitized for paths), `{project}` (project sanitized for paths). A leading
+/// `~` is expanded to `$HOME`. Relative patterns are resolved against the
+/// repository's parent directory. An empty/blank pattern falls back to
+/// [`DEFAULT_WORKTREE_PATTERN`].
 pub fn worktree_path(repo: &Path, pattern: &str, branch: &str, project: &str) -> PathBuf {
     let repo_name = repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+    let pattern = if pattern.trim().is_empty() {
+        DEFAULT_WORKTREE_PATTERN
+    } else {
+        pattern
+    };
     let expanded = pattern
         .replace("{repo}", repo_name)
         .replace("{branch}", &sanitize_branch(branch))
-        .replace("{project}", project);
+        .replace("{project}", &sanitize_project(project));
     let path = expand_tilde(&expanded);
     if path.is_absolute() {
         path
@@ -231,6 +261,33 @@ mod tests {
             worktree_path(repo, "~/wt/{repo}", "b", "p"),
             PathBuf::from(home).join("wt/myproject")
         );
+        // Empty/blank pattern uses the default.
+        assert_eq!(
+            worktree_path(repo, "", "b", "p"),
+            PathBuf::from("/home/me/src/myproject.worktrees/b")
+        );
+        assert_eq!(
+            worktree_path(repo, "   ", "b", "p"),
+            PathBuf::from("/home/me/src/myproject.worktrees/b")
+        );
+        // Project placeholder is sanitized against separators and `..`.
+        assert_eq!(
+            worktree_path(repo, "/tmp/wt/{project}/{branch}", "b", "../evil"),
+            PathBuf::from("/tmp/wt/--evil/b")
+        );
+        assert_eq!(
+            worktree_path(repo, "/tmp/wt/{project}/{branch}", "b", "a/b"),
+            PathBuf::from("/tmp/wt/a-b/b")
+        );
+        assert_eq!(
+            worktree_path(repo, "/tmp/wt/{project}/{branch}", "b", ".."),
+            PathBuf::from("/tmp/wt/-/b")
+        );
+        assert_eq!(
+            worktree_path(repo, "/tmp/wt/{project}/{branch}", "b", ""),
+            PathBuf::from("/tmp/wt/project/b")
+        );
+        assert_eq!(sanitize_project("v1.2"), "v1.2");
     }
 
     #[test]

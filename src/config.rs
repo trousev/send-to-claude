@@ -13,12 +13,15 @@
 //! myproject = /home/trousev/src/myproject
 //! ```
 //!
-//! Keys and values are split on the first `=` and trimmed. Values may be
-//! wrapped in double quotes to preserve leading/trailing whitespace; inside
-//! quotes `\"`, `\\`, `\n`, `\r` and `\t` are recognized. `#` starts a
-//! comment only at the beginning of a (trimmed) line. Saving rewrites the
-//! full file with the known settings (comments and unknown keys are not
-//! preserved).
+//! Keys and values are split on the first `=` outside double quotes and
+//! trimmed. Keys and values may be wrapped in double quotes to preserve
+//! leading/trailing whitespace or special characters; inside quotes `\"`,
+//! `\\`, `\n`, `\r` and `\t` are recognized. `#` starts a comment only at
+//! the beginning of a (trimmed) line. Saving rewrites the full file with the
+//! known settings (comments and unknown keys are not preserved) and is
+//! atomic (temp file in the same directory + rename). Project names must be
+//! non-empty, trimmed and free of control characters; they may contain `=`,
+//! `#`, spaces and non-ASCII characters (encoded symmetrically on save/load).
 
 use std::fs;
 use std::path::Path;
@@ -74,18 +77,22 @@ impl Config {
                 section = Some(line[1..line.len() - 1].trim().to_string());
                 continue;
             }
-            let Some((key, rest)) = line.split_once('=') else {
+            let Some((key_raw, rest)) = split_key_value(line) else {
                 continue;
             };
-            let key = key.trim();
+            let key_raw = key_raw.trim();
+            if key_raw.is_empty() {
+                continue;
+            }
+            let key = decode_value(key_raw);
             if key.is_empty() {
                 continue;
             }
             let value = decode_value(rest.trim());
             match section.as_deref() {
-                Some("projects") => cfg.set_project(key, &value),
+                Some("projects") => cfg.set_project(&key, &value),
                 Some(_) => { /* unknown section: ignore */ }
-                None => match key {
+                None => match key.as_str() {
                     "agent" => cfg.agent = value,
                     "template" => cfg.template = value,
                     "worktree" => {
@@ -116,13 +123,23 @@ impl Config {
         ));
         s.push_str("\n[projects]\n");
         for (name, folder) in &self.projects {
-            s.push_str(&format!("{} = {}\n", name, encode_value(folder)));
+            s.push_str(&format!(
+                "{} = {}\n",
+                encode_key(name),
+                encode_value(folder)
+            ));
         }
         s
     }
 
-    /// Save configuration to `path`, creating parent directories.
+    /// Save configuration to `path`, creating parent directories. The file is
+    /// written atomically via a temporary file in the same directory and a
+    /// rename. Rejects invalid project names instead of silently losing them.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        for (name, _) in &self.projects {
+            validate_project_name(name)
+                .map_err(|e| format!("invalid project name {name:?}: {e}"))?;
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -133,8 +150,30 @@ impl Config {
                 })?;
             }
         }
-        fs::write(path, self.to_text())
-            .map_err(|e| format!("failed to write config {}: {e}", path.display()))
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(".{file_name}.tmp-{}-{nanos}", std::process::id());
+        let tmp_path = match dir {
+            Some(d) => d.join(tmp_name),
+            None => Path::new(&tmp_name).to_path_buf(),
+        };
+        let text = self.to_text();
+        if let Err(e) = fs::write(&tmp_path, text) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write config {}: {e}", path.display()));
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to replace config {}: {e}", path.display()));
+        }
+        Ok(())
     }
 
     /// Look up a project folder by name.
@@ -147,10 +186,13 @@ impl Config {
     }
 
     /// Add a project or update the folder of an existing one (order preserved).
+    /// Invalid names (empty, untrimmed, control characters) are ignored here;
+    /// use [`validate_project_name`] for explicit error reporting (the UI does
+    /// this before starting, and [`Config::save`] rejects them).
     pub fn set_project(&mut self, name: &str, folder: &str) {
         let name = name.trim();
         let folder = folder.trim();
-        if name.is_empty() {
+        if validate_project_name(name).is_err() {
             return;
         }
         if let Some((_, f)) = self.projects.iter_mut().find(|(n, _)| n == name) {
@@ -206,6 +248,47 @@ impl Config {
     }
 }
 
+/// Validate a project name used as a config key.
+///
+/// Names are trimmed; empty names, surrounding whitespace and control
+/// characters are rejected. `=`, leading `#`, spaces and non-ASCII characters
+/// are allowed and quoted/escaped symmetrically on save/load.
+pub fn validate_project_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("project name is empty".into());
+    }
+    if name.trim() != name {
+        return Err("project name has leading/trailing whitespace".into());
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err("project name contains control characters".into());
+    }
+    Ok(())
+}
+
+fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else if b == b'"' && i == 0 {
+            // Opening quote only at the start of the key.
+            in_quotes = true;
+        } else if b == b'=' {
+            return Some((&line[..i], &line[i + 1..]));
+        }
+    }
+    None
+}
+
 fn normalize_folder(folder: &str) -> String {
     let t = folder.trim();
     if t.len() > 1 {
@@ -253,16 +336,17 @@ fn decode_value(raw: &str) -> String {
     }
 }
 
-fn encode_value(value: &str) -> String {
-    let needs_quotes = value.is_empty()
+fn value_needs_quotes(value: &str) -> bool {
+    value.is_empty()
         || value != value.trim()
         || value.starts_with('#')
+        || value.starts_with('[')
         || value
             .chars()
-            .any(|c| matches!(c, '"' | '\\' | '\n' | '\r' | '\t'));
-    if !needs_quotes {
-        return value.to_string();
-    }
+            .any(|c| matches!(c, '"' | '\\' | '\n' | '\r' | '\t') || c.is_whitespace())
+}
+
+fn quote_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for c in value.chars() {
@@ -277,6 +361,26 @@ fn encode_value(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn encode_value(value: &str) -> String {
+    let needs_quotes = value.is_empty()
+        || value != value.trim()
+        || value.starts_with('#')
+        || value
+            .chars()
+            .any(|c| matches!(c, '"' | '\\' | '\n' | '\r' | '\t'));
+    if !needs_quotes {
+        return value.to_string();
+    }
+    quote_value(value)
+}
+
+fn encode_key(key: &str) -> String {
+    if !key.is_empty() && !value_needs_quotes(key) && !key.contains('=') {
+        return key.to_string();
+    }
+    quote_value(key)
 }
 
 #[cfg(test)]
@@ -350,6 +454,53 @@ weird = "a \"quoted\" value"
         c.remove_project("proj2");
         assert_eq!(c.projects.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn roundtrip_special_project_names() {
+        let mut c = Config::default();
+        let names = [
+            ("a=b", "/tmp/eq"),
+            ("#leading", "/tmp/hash"),
+            ("proj with spaces", "/tmp/spaces"),
+            ("проект", "/tmp/cyrillic"),
+            ("quote\"and\\slash", "/tmp/q"),
+            ("[bracket]", "/tmp/bracket"),
+        ];
+        for (name, folder) in names {
+            assert!(validate_project_name(name).is_ok(), "{name:?}");
+            c.set_project(name, folder);
+        }
+        assert_eq!(c.projects.len(), names.len());
+        let text = c.to_text();
+        let loaded = Config::parse(&text);
+        assert_eq!(loaded.projects, c.projects);
+        for (name, folder) in names {
+            assert_eq!(loaded.get_project(name), Some(folder));
+        }
+        let dir = temp_path("special");
+        let path = dir.join("config.toml");
+        c.save(&path).unwrap();
+        assert_eq!(Config::load(&path), c);
+        // Atomic save leaves no temp files behind.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_project_names_are_rejected() {
+        for bad in ["", "   ", " has space", "tab\tinside", "newline\ninside"] {
+            assert!(validate_project_name(bad).is_err(), "{bad:?}");
+        }
+        let mut c = Config::default();
+        c.projects.push(("bad\nname".into(), "/tmp/x".into()));
+        let path = temp_path("invalid").join("config.toml");
+        assert!(c.save(&path).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

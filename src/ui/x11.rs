@@ -1,14 +1,15 @@
 //! Thin X11 helpers on top of x11rb: windows, cursors, image blits in strips,
 //! stipple dimming and clipboard paste.
 
+use std::collections::VecDeque;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
     self, Atom, AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, ConnectionExt as _, CreateGCAux,
-    CreateWindowAux, Cursor, EventMask, FillStyle, Gcontext, ImageFormat, InputFocus, Pixmap,
-    Window, WindowClass,
+    CreateWindowAux, Cursor, EventMask, FillStyle, Gcontext, ImageFormat, ImageOrder, InputFocus,
+    Pixmap, VisualClass, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -45,6 +46,39 @@ pub struct WindowRes {
     pub width: u16,
 }
 
+/// Split a blit into strips that fit the X11 maximum request size.
+/// Returns the number of rows per strip (0 only when the region is empty).
+fn rows_per_strip(region_w: u32, region_h: u32, max_request: usize) -> Result<usize, String> {
+    if region_w == 0 || region_h == 0 {
+        return Ok(0);
+    }
+    let row_bytes = region_w as usize * 4;
+    if row_bytes > max_request {
+        return Err(format!(
+            "X11 blit row is too wide: {row_bytes} bytes for width {region_w}, maximum request {max_request} bytes"
+        ));
+    }
+    Ok(((max_request / row_bytes).max(1)).min(region_h as usize))
+}
+
+fn check_blit_bounds(
+    img_w: u32,
+    img_h: u32,
+    src_x: u32,
+    src_y: u32,
+    region_w: u32,
+    region_h: u32,
+) -> Result<(), String> {
+    let x1 = src_x as u64 + region_w as u64;
+    let y1 = src_y as u64 + region_h as u64;
+    if x1 > img_w as u64 || y1 > img_h as u64 {
+        return Err(format!(
+            "blit region ({src_x},{src_y}) {region_w}x{region_h} exceeds image {img_w}x{img_h}"
+        ));
+    }
+    Ok(())
+}
+
 impl X11 {
     pub fn connect() -> Result<Self, String> {
         let (conn, screen_num) = RustConnection::connect(None)
@@ -59,6 +93,38 @@ impl X11 {
         let height = screen.height_in_pixels;
         let depth = screen.root_depth;
         let visual = screen.root_visual;
+        if setup.image_byte_order != ImageOrder::LSB_FIRST {
+            return Err(format!(
+                "unsupported X11 image byte order {:?}: only LSBFirst is supported",
+                setup.image_byte_order
+            ));
+        }
+        if depth != 24 && depth != 32 {
+            return Err(format!(
+                "unsupported X11 root depth {depth}: only 24 or 32-bit TrueColor is supported"
+            ));
+        }
+        let visual_info = screen
+            .allowed_depths
+            .iter()
+            .flat_map(|d| d.visuals.iter())
+            .find(|v| v.visual_id == visual)
+            .ok_or_else(|| format!("X11 root visual {visual:#x} not found in screen visuals"))?;
+        if visual_info.class != VisualClass::TRUE_COLOR {
+            return Err(format!(
+                "unsupported X11 root visual class {:?}: only TrueColor is supported",
+                visual_info.class
+            ));
+        }
+        if visual_info.red_mask != 0xff0000
+            || visual_info.green_mask != 0x00ff00
+            || visual_info.blue_mask != 0x0000ff
+        {
+            return Err(format!(
+                "unsupported X11 TrueColor masks r={:#x} g={:#x} b={:#x}: expected 0xff0000/0x00ff00/0x0000ff",
+                visual_info.red_mask, visual_info.green_mask, visual_info.blue_mask
+            ));
+        }
 
         let intern = |name: &str| -> Result<Atom, String> {
             conn.intern_atom(false, name.as_bytes())
@@ -322,12 +388,37 @@ impl X11 {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
+        if region_w == 0 || region_h == 0 {
+            return Ok(());
+        }
+        if region_w > u16::MAX as u32 || region_h > u16::MAX as u32 {
+            return Err(format!(
+                "blit region {region_w}x{region_h} exceeds X11 16-bit dimensions"
+            ));
+        }
+        if dst_x < i16::MIN as i32
+            || dst_x > i16::MAX as i32
+            || dst_y < i16::MIN as i32
+            || dst_y > i16::MAX as i32
+        {
+            return Err(format!(
+                "blit destination ({dst_x},{dst_y}) is out of X11 range"
+            ));
+        }
+        check_blit_bounds(img.width, img.height, src_x, src_y, region_w, region_h)?;
+        let expected = img.width as usize * img.height as usize * 4;
+        if img.pixels.len() < expected {
+            return Err(format!(
+                "image buffer is too small: expected at least {expected} bytes, got {}",
+                img.pixels.len()
+            ));
+        }
         let max_request = self.conn.maximum_request_bytes().saturating_sub(1024);
         if max_request < 4096 {
             return Err("X11 maximum request size is too small".into());
         }
+        let rows_per_strip = rows_per_strip(region_w, region_h, max_request)?;
         let row_bytes = region_w as usize * 4;
-        let rows_per_strip = ((max_request / row_bytes).max(1)).min(region_h as usize);
         let mut buf = vec![0u8; row_bytes * rows_per_strip];
         let mut y = 0u32;
         while y < region_h {
@@ -446,7 +537,7 @@ impl X11 {
 
     /// Ask the CLIPBOARD owner for UTF-8 text (short timeout).
     /// Other X events received while waiting are appended to `pending`.
-    pub fn request_clipboard(&self, win: Window, pending: &mut Vec<Event>) -> Option<String> {
+    pub fn request_clipboard(&self, win: Window, pending: &mut VecDeque<Event>) -> Option<String> {
         if self
             .conn
             .convert_selection(
@@ -479,7 +570,7 @@ impl X11 {
                     let _ = self.conn.flush();
                     return Some(decoded);
                 }
-                Ok(Some(other)) => pending.push(other),
+                Ok(Some(other)) => pending.push_back(other),
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         return None;
@@ -489,5 +580,36 @@ impl X11 {
                 Err(_) => return None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_splitting_fits_max_request() {
+        assert_eq!(rows_per_strip(100, 50, 4096).unwrap(), 10);
+        assert_eq!(rows_per_strip(100, 3, 4096).unwrap(), 3);
+        assert_eq!(rows_per_strip(1, 50, 4096).unwrap(), 50);
+        assert_eq!(rows_per_strip(0, 50, 4096).unwrap(), 0);
+        assert_eq!(rows_per_strip(100, 0, 4096).unwrap(), 0);
+        // A single row larger than the request limit is a clear error.
+        let err = rows_per_strip(2000, 10, 4096).unwrap_err();
+        assert!(err.contains("too wide"), "{err}");
+        // Boundaries: row exactly at limit still yields one row.
+        assert_eq!(rows_per_strip(1024, 10, 4096).unwrap(), 1);
+        assert!(rows_per_strip(1025, 10, 4096).is_err());
+    }
+
+    #[test]
+    fn blit_bounds_checks_source_rectangle() {
+        assert!(check_blit_bounds(100, 50, 0, 0, 100, 50).is_ok());
+        assert!(check_blit_bounds(100, 50, 99, 49, 1, 1).is_ok());
+        assert!(check_blit_bounds(100, 50, 100, 0, 1, 1).is_err());
+        assert!(check_blit_bounds(100, 50, 0, 50, 1, 1).is_err());
+        assert!(check_blit_bounds(100, 50, 90, 40, 11, 1).is_err());
+        assert!(check_blit_bounds(100, 50, 90, 40, 10, 11).is_err());
+        assert!(check_blit_bounds(100, 50, u32::MAX, 0, 1, 1).is_err());
     }
 }

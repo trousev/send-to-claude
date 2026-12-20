@@ -50,14 +50,31 @@ terminal.
    - Release build (~1.7 MB), unit tests for UI logic, manual real-display
      end-to-end checks (drag selection, Russian typing, folder picker,
      project dropdown, error state, clipboard paste, worktree creation).
+5. **Phase 5: independent review fixes — DONE**
+   - `--select` consistently documented/tested as source-image pixels.
+   - Config: symmetric quoted/escaped project keys (`=`, `#`, spaces, Cyrillic),
+     project name validation, atomic save; UI Start validation with red error.
+   - Directory picker: symlinked dirs, padding-safe hit testing (shared
+     hover/click helper), full-window modal scrim, larger centered panel,
+     hidden background hover states.
+   - Paste into Project clears auto-project; paste into disabled Branch skipped;
+     clipboard pending events processed in order (VecDeque).
+   - Status area fits 3 lines with descenders, clipped + ellipsis.
+   - X11 blit: visual/depth/byte-order/mask validation, zero-width guard,
+     max-request width guard, source bounds checks, pure strip-math tests.
+   - Worktree: path placeholder sanitized against `/`/`..`, blank pattern
+     defaults; screenshot saved only after worktree success; dry-run validates
+     branch only when worktree enabled; portal timeout no longer joins a
+     possibly-blocked reader; MIT LICENSE added.
+
 
 ## UX flow
 
 1. Global hotkey launches `send-to-claude`.
 2. App immediately captures the full screen via portal (blocking; ~fast).
 3. Fullscreen overlay shows frozen screen with dimming and crosshair/selection.
-4. On mouse-up, crop selection and save it to
-   `<data>/shots/shot-YYYYMMDD-HHMMSS.png` (UTC timestamp, unique suffix).
+4. On mouse-up, crop selection (image is saved later, on successful Start, to
+   `<data>/shots/shot-YYYYMMDD-HHMMSS.png`).
 5. Form window:
    - preview of cropped selection;
    - project name and folder (choose existing config project, or type folder
@@ -66,10 +83,12 @@ terminal.
    - prompt textarea;
    - agent command (default from config).
 6. "Start":
+   - validate project name/folder/branch (when worktree enabled);
    - resolve/create project entry;
    - if worktree enabled: `worktree_path` + `create_worktree` (errors shown
      clearly);
    - effective `worktree` = created path or original folder;
+   - only after worktree success: save shot via `save_shot`;
    - `render_prompt(user_prompt, shot_path)`, `expand_template`, `launch`.
 7. Exit the app; the terminal with the agent is now running.
 
@@ -161,14 +180,18 @@ myproject = /home/trousev/src/myproject
 - `[projects]`: project name -> folder; duplicate names update in place,
   preserving order. Unknown sections/keys are ignored on load and not
   preserved on save (known settings are rewritten with a header).
-- `Config::save` creates parent directories; loading never writes.
+- Project names may be quoted/escaped symmetrically (`=`, leading `#`, spaces,
+  Cyrillic); validation rejects empty/untrimmed/control names in UI and save.
+- `Config::save` creates parent directories and writes atomically (temp file +
+  rename); loading never writes.
 
 ## Worktrees
 
 - `worktree_path(repo, pattern, branch, project)`: `{repo}` = repo basename,
   `{branch}` = branch with `/` and other unsafe chars replaced by `-`,
-  `{project}` = project name. Leading `~` expands to `$HOME`; relative patterns
-  resolve against repo's parent; absolute paths kept.
+  `{project}` = project name sanitized against `/`, `\`, control chars and `..`.
+  Leading `~` expands to `$HOME`; relative patterns resolve against repo's
+  parent; absolute paths kept; blank pattern falls back to the default.
 - `create_worktree(repo, path, branch)`: validates branch (non-empty, no
   whitespace, no `..`, no leading `-`, no invalid ref chars), checks git repo,
   path not existing, branch not existing, creates parent dirs, runs

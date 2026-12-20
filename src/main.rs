@@ -85,7 +85,8 @@ fn print_help() {
          \t-V, --version              Print version\n\
          \t--config <path>            Config file (default: {config})\n\
          \t--screenshot <png>         Use an existing PNG instead of live capture (GUI)\n\
-         \t--select x,y,w,h           Skip drag and crop this source-image rectangle (GUI)\n\
+         \t--select x,y,w,h           Skip drag; crop this source-image rect (GUI).\n\
+         \t                           x,y,w,h are source screenshot/image pixels, clamped.\n\
          \t--capture <out.png>        Capture the screen via portal to a PNG and exit\n\
          \t--print-config             Print the effective config and exit\n\
          \t--dry-run                  CLI mode: print selected data and expanded command, do not launch\n\
@@ -119,8 +120,8 @@ fn dry_run(args: &Args, cfg_path: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("project '{project}' not found in {}", cfg_path.display()))?
         .to_string();
     let branch = args.branch.clone().unwrap_or_else(default_branch);
-    validate_branch(&branch)?;
     let effective_worktree = if cfg.worktree {
+        validate_branch(&branch)?;
         worktree_path(Path::new(&folder), &cfg.worktree_pattern, &branch, project)
             .display()
             .to_string()
@@ -235,6 +236,20 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_select_accepts_source_image_rect() {
+        assert_eq!(parse_select("10,20,300,400").unwrap(), (10, 20, 300, 400));
+        assert_eq!(parse_select(" -5 , 0 , 10 , 20 ").unwrap(), (-5, 0, 10, 20));
+        for bad in ["1,2,3", "1,2,0,4", "1,2,4,-1", "a,2,3,4", ""] {
+            assert!(parse_select(bad).is_err(), "{bad:?}");
         }
     }
 }
