@@ -4,8 +4,9 @@
 Маленькое быстрое приложение на чистом Rust: X11 overlay поверх Wayland/XWayland,
 скриншот через XDG Desktop Portal, собственный рендер интерфейса (X11 + `ab_glyph`).
 
-**Статус:** фазы 1–4 готовы — ядро, X11 overlay выделения, форма, запуск и полировка.
-План и карта модулей — в [PLAN.md](PLAN.md).
+**Статус:** базовое ядро B1 готово — профили агентов/проектов, AI-метаданные
+(`$problem_title`, `$branch_name`), плейсхолдеры и миграция конфига. UI настроек
+и новая форма — следующий этап. План и карта модулей — в [PLAN.md](PLAN.md).
 
 ## Сборка и установка
 
@@ -27,7 +28,8 @@ send-to-claude --config /path/to/config.toml --print-config
 send-to-claude --capture /tmp/shot.png        # снять экран через portal и сохранить PNG
 send-to-claude --screenshot /tmp/shot.png     # GUI поверх готового PNG (без portal)
 send-to-claude --screenshot /tmp/shot.png --select 100,100,1200,800 --config /tmp/cfg.toml
-send-to-claude --dry-run --project myproject --prompt "почини баг" --screenshot /tmp/shot.png
+send-to-claude --dry-run --project icarus --prompt "почини баг" --screenshot /tmp/shot.png \
+  --problem-title "Red Color Is Not Really Red" --branch-name red-color-is-not-really-red
 ```
 
 Флаги:
@@ -41,9 +43,14 @@ send-to-claude --dry-run --project myproject --prompt "почини баг" --sc
   край допускаются и зажимаются).
 - `--capture <out.png>` — снять экран через portal и выйти (без GUI).
 - `--print-config` — напечатать действующую конфигурацию.
-- `--dry-run` — CLI-режим: вывести проект/папку/заголовок/скриншот/промпт и
-  раскрытую команду, ничего не создавая и не запуская. Работает только с
-  `--project`; имеет приоритет над `--screenshot`/`--select` и не открывает GUI.
+- `--dry-run` — CLI-режим: вывести выбранные профили, проект/папку/заголовок,
+  `problem_title`/`branch_name`, скриншот/промпт и раскрытую команду, ничего не
+  создавая и не запуская. Требует `--project` (имя профиля проекта); профиль
+  агента по умолчанию — последний выбранный (`last_agent`), либо `--agent <name>`.
+  Имеет приоритет над `--screenshot`/`--select` и не открывает GUI.
+- `--agent <name>` — профиль агента для `--dry-run`.
+- `--problem-title <title>` / `--branch-name <slug>` — подставить AI-метаданные
+  для `--dry-run` (в GUI их генерирует DeepInfra).
 
 ### Поток GUI
 
@@ -122,69 +129,137 @@ send-to-claude --dry-run --project myproject --prompt "почини баг" --sc
 `~/.config/send-to-claude/config.toml`). Файл создаётся/перезаписывается при
 запуске из GUI; отсутствие файла = настройки по умолчанию.
 
+Модель настроек: **профили агентов** (полная команда запуска), **профили
+проектов** (имя + папка + пользовательский заголовок), выбранные последними
+(`last_agent`, `last_project`) и опциональный `api_key` для DeepInfra.
+
 ```toml
-# комментарии в начале строки
-agent = claude --dangerously-skip-permissions
-template = gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt
+# send-to-claude config
+api_key =
+last_agent = Claude
+last_project = icarus
+
+[agents]
+Claude = gnome-terminal --title $title --working-directory $folder -- claude -p $prompt
+Herdr Pi = herdr-app do 'worktree.new {"repo":"$folder_json","name":"$problem_title_json","argv":["limited","4G","2CPU","--","pi"],"task":"$prompt_json"}'
 
 [projects]
-myproject = /home/trousev/src/myproject
+icarus = /home/trousev/src/icarus
+
+[project_titles]
+icarus = Icarus
 ```
 
+Для свежей установки: один профиль агента `Claude` с командой
+`gnome-terminal --title $title --working-directory $folder -- claude -p $prompt`,
+проектов нет, `last_agent = Claude`, `last_project = ""`, `api_key = ""`.
+
 Формат простой INI-подобный (не настоящий TOML), без зависимостей:
-`key = value`, секция `[projects]` — `имя = путь`. Ключи и значения можно брать в
-двойные кавычки (с экранированием `\" \\ \n \r \t`), поэтому имена проектов
-с `=`, ведущим `#`, пробелами и кириллицей корректно сохраняются и читаются.
-Имя проекта должно быть непустым, без ведущих/хвостовых пробелов и управляющих
-символов (иначе «Начать» покажет ошибку, а сохранение конфига вернёт ошибку).
+`key = value`, секции `[agents]`, `[projects]` (имя = путь), `[project_titles]`
+(имя = заголовок). Ключи и значения можно брать в двойные кавычки
+(с экранированием `\" \\ \n \r \t`), поэтому имена профилей с `=`, ведущим `#`,
+пробелами, кавычками и кириллицей корректно сохраняются и читаются. Имена
+профилей должны быть непустыми, без ведущих/хвостовых пробелов и управляющих
+символов; `Config::upsert_*` нормализует края, `Config::save` отклоняет
+некорректные имена. Дубликаты обновляются на месте с сохранением порядка.
 Запись конфига атомарная: временный файл в той же директории + `rename`.
 Неизвестные ключи при загрузке игнорируются, при сохранении файл переписывается
 с известными настройками.
 
+`title` из профиля проекта — это пользовательский заголовок (например `Icarus`);
+автоматического префикса `send-to-claude:` больше нет. Для проекта без записи в
+`[project_titles]` заголовок совпадает с именем проекта.
+
+### Профили, выбор и API-ключ
+
+- **Агент** (`AgentProfile { name, command }`) — полная команда запуска; старых
+  отдельных настроек `agent` и `template` больше нет, плейсхолдеры `$agent` /
+  `$agent_json` удалены.
+- **Проект** (`ProjectProfile { name, folder, title }`) — имя, папка и заголовок;
+  `$folder` и `$title` в шаблоне берутся из выбранного профиля проекта.
+- `Config::selected_agent()` / `selected_project()` возвращают последний
+  выбранный профиль, а если он отсутствует — первый доступный (или `None`).
+  `set_last_agent` / `set_last_project` выбирают только существующие профили;
+  при удалении выбранного профиля выбор падает на первый оставшийся или пустую
+  строку.
+- API-ключ DeepInfra (`Config::resolve_api_key()`) ищется по приоритету:
+  1. непустой `api_key` в конфиге;
+  2. непустая переменная окружения `DEEPINFRA_API_KEY`;
+  3. строка `DEEPINFRA_API_KEY=...` в `~/.secrets` (пробелы и парные кавычки
+     обрезаются; остальные ключи из файла не читаются).
+  Если ключа нет — AI-генерация вернёт понятную ошибку.
+
 ### Плейсхолдеры шаблона
 
 `$name` или `${name}`. Обычные значения подставляются в одинарных кавычках
-(shell-safe, **не нужно** оборачивать их в кавычки в шаблоне), кроме `$agent` —
-он вставляется как есть, чтобы можно было передавать флаги (например
-`claude --dangerously-skip-permissions`). Неизвестные переменные (например
-`$HOME`) остаются как есть.
+(shell-safe, **не нужно** оборачивать их в кавычки в шаблоне). Неизвестные
+переменные (например `$HOME`) остаются как есть. Удалённые `$agent`,
+`$agent_json`, `${agent}`, `${agent_json}`, `$worktree`, `$branch` неизвестны и
+не раскрываются.
 
-JSON-плейсхолдеры (`*_json`) подставляют **содержимое JSON-строки без
-внешних кавычек**, экранированное по RFC 8259 (юникод/кириллица остаются
-как есть), и одновременно безопасное внутри JSON, обёрнутого в **одинарные
-кавычки shell**. Их нужно писать внутри JSON в одинарных кавычках, например
+JSON-плейсхолдеры (`*_json`) подставляют **содержимое JSON-строки без внешних
+кавычек**, экранированное по RFC 8259 (юникод/кириллица остаются как есть), и
+одновременно безопасное внутри JSON, обёрнутого в **одинарные кавычки shell**
+(`'` экранируется как `'\''`). Их нужно писать внутри JSON в одинарных
+кавычках, например
 `herdr-app do 'worktree.new {"repo":"$folder_json","task":"$prompt_json"}'` —
 не оборачивайте их в дополнительные кавычки и не используйте двойные кавычки
-shell для всего JSON. `$agent_json` подставляет **готовый JSON-массив строк**
-(без внешних кавычек), полученный shell-подобным разбиением команды агента
-(пробелы, одинарные/двойные кавычки, backslash-экранирование); апострофы в
-нём также экранируются для контекста одинарных кавычек shell. Шаблон для него
-пишется как `"argv":$agent_json`. Несбалансированные кавычки или пустой argv
-дают понятную ошибку.
+shell для всего JSON.
 
 | Плейсхолдер | Значение | Контекст |
 |---|---|---|
-| `$project` | имя проекта | shell-quoted |
+| `$project` | имя профиля проекта | shell-quoted |
 | `$folder` | папка проекта (она же рабочий каталог запуска) | shell-quoted |
+| `$title` | пользовательский заголовок профиля проекта | shell-quoted |
 | `$prompt` | итоговый промпт (с путём к скриншоту) | shell-quoted |
-| `$agent` | команда агента (без кавычек, должна быть не пустой) | **как есть** |
-| `$title` | заголовок окна (`send-to-claude: <project>`) | shell-quoted |
+| `$problem_title` | AI-заголовок проблемы (человекочитаемый) | shell-quoted |
+| `$branch_name` | AI-slug ветки (`kebab-case`, `[a-z0-9-]`) | shell-quoted |
 | `$image` | путь к сохранённому скриншоту | shell-quoted |
-| `$folder_json` | папка как содержимое JSON-строки (без кавычек) | внутри JSON в `'...'` |
-| `$project_json` | имя проекта как содержимое JSON-строки (без кавычек) | внутри JSON в `'...'` |
-| `$prompt_json` | промпт как содержимое JSON-строки (без кавычек) | внутри JSON в `'...'` |
-| `$agent_json` | полный JSON-массив argv из команды агента | внутри JSON в `'...'`, без кавычек вокруг |
-| `$title_json` | заголовок как содержимое JSON-строки (без кавычек) | внутри JSON в `'...'` |
-| `$image_json` | путь к скриншоту как содержимое JSON-строки (без кавычек) | внутри JSON в `'...'` |
+| `$project_json` | имя проекта как содержимое JSON-строки | внутри JSON в `'...'` |
+| `$folder_json` | папка как содержимое JSON-строки | внутри JSON в `'...'` |
+| `$title_json` | заголовок как содержимое JSON-строки | внутри JSON в `'...'` |
+| `$prompt_json` | промпт как содержимое JSON-строки | внутри JSON в `'...'` |
+| `$problem_title_json` | AI-заголовок как содержимое JSON-строки | внутри JSON в `'...'` |
+| `$branch_name_json` | AI-slug как содержимое JSON-строки | внутри JSON в `'...'` |
+| `$image_json` | путь к скриншоту как содержимое JSON-строки | внутри JSON в `'...'` |
 
-Пример для терминала GNOME (по умолчанию, остаётся универсальным):
+Пример для терминала GNOME (профиль по умолчанию):
 
 ```text
-gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt
+gnome-terminal --title $title --working-directory $folder -- claude -p $prompt
 ```
 
 Дополнительно запущенному процессу выставляются переменные окружения
-`SEND_TO_CLAUDE_{PROJECT,FOLDER,PROMPT,AGENT,TITLE,IMAGE}`.
+`SEND_TO_CLAUDE_{PROJECT,FOLDER,TITLE,PROMPT,PROBLEM_TITLE,BRANCH_NAME,IMAGE}`
+(переменной `SEND_TO_CLAUDE_AGENT` больше нет). Рабочий каталог запуска —
+`$folder`.
+
+### AI-метаданные (DeepInfra)
+
+При старте из GUI с промптом и скриншотом ядро делает **один** запрос к
+DeepInfra OpenAI-совместимому endpoint
+`https://api.deepinfra.com/v1/openai/chat/completions`, модель
+`deepseek-ai/DeepSeek-V4.1-Flash` (vision), `reasoning_effort: "low"`,
+`temperature: 0.2`, `max_tokens: 1024`. В запрос входят текстовый промпт
+пользователя (без пути к скриншоту) и PNG скриншота как `data:image/png;base64,...`.
+Модель возвращает только JSON `{"problem_title": "...", "branch_name": "..."}`;
+ответ устойчиво разбирается даже с code fences/лишним текстом. `branch_name`
+санитизируется в `[a-z0-9-]`, ограничивается 64 символами, при отсутствии/ошибке
+выводится из `problem_title` (`slugify_branch`, fallback `bug-fix`).
+
+**HTTP выполняется через системный бинарник `curl`** (`std::process::Command`,
+таймаут 60 с) — новых Rust-зависимостей нет; `curl` является runtime-зависимостью
+(на Ubuntu уже есть `/usr/bin/curl`). Ключ не печатается в ошибках и не попадает
+в командную строку логов. Публичный API для UI:
+
+```rust
+pub struct ProblemMeta { pub problem_title: String, pub branch_name: String }
+pub fn generate_problem_meta(api_key: &str, screenshot_png: &[u8], user_prompt: &str)
+    -> Result<ProblemMeta, String>;
+pub fn parse_problem_meta(content: &str) -> Result<ProblemMeta, String>;
+pub fn slugify_branch(title: &str) -> String;
+pub fn encode_png_bytes(img: &RgbaImage) -> Result<Vec<u8>, String>;
+```
 
 ### Интеграция с Herdr (worktree.new)
 
@@ -193,16 +268,17 @@ gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt
 worktree не создаёт: он лишь подставляет поля в шаблон и сразу выходит, а
 создание worktree происходит асинхронно на стороне Herdr. Готовая конфигурация:
 
-```text
-agent = limited 4G 2CPU -- pi
-template = herdr-app do 'worktree.new {"repo":"$folder_json","name":"$project_json","argv":$agent_json,"task":"$prompt_json"}'
+```toml
+[agents]
+Herdr Pi = herdr-app do 'worktree.new {"repo":"$folder_json","name":"$problem_title_json","argv":["limited","4G","2CPU","--","pi"],"task":"$prompt_json"}'
 ```
 
 - `repo` — путь к репозиторию (`$folder_json`, `~` раскрывает Herdr);
-- `name` — заголовок space и slug ветки (`$project_json`, т.е. имя проекта);
-- `argv` — готовый JSON-массив из `$agent_json` (команда агента разбивается
-  shell-подобно, например `limited 4G 2CPU -- pi` →
-  `["limited","4G","2CPU","--","pi"]`);
+- `name` — заголовок space и slug ветки (используйте `$problem_title_json`
+  и/или `$branch_name_json`; старые `$agent_json`/`$project` можно заменить при
+  миграции вручную или оставить `$project_json` как имя профиля проекта);
+- `argv` — готовый JSON-массив аргументов агента (в профиле хранится целиком,
+  например `["limited","4G","2CPU","--","pi"]`);
 - `task` — первый промпт агенту (`$prompt_json` уже включает
   `\n\nScreenshot: <path>`, если есть скриншот);
 - при необходимости в JSON можно добавить `"folder":"Common"` (папка в
@@ -210,32 +286,41 @@ template = herdr-app do 'worktree.new {"repo":"$folder_json","name":"$project_js
 
 Все JSON-плейсхолдеры уже возвращают содержимое строк без внешних кавычек и
 безопасны внутри одинарных кавычек shell (`'` экранируется как `'\''`), поэтому
-кавычки вокруг них в шаблоне добавлять не нужно; `$agent_json` — это уже
-целиком массив, а не строка.
+кавычки вокруг них в шаблоне добавлять не нужно.
 
 ### Worktree и внешняя оркестрация
 
 Встроенного создания git worktree в приложении больше нет: это вне зоны
 ответственности `send-to-claude`. Если нужен worktree, его должен создать
-внешний оркестратор или сам шаблон запуска. Например, шаблон может создать
-worktree и перейти в него перед запуском агента:
+внешний оркестратор или сам шаблон запуска. Например, профиль агента может
+создать worktree и перейти в него перед запуском агента:
 
 ```text
-sh -c 'ts="send-$(date -u +%Y%m%d-%H%M%S)"; dir="${SEND_TO_CLAUDE_FOLDER}.worktrees/$ts"; git -C "$SEND_TO_CLAUDE_FOLDER" worktree add -b "$ts" "$dir" && cd "$dir" && exec $SEND_TO_CLAUDE_AGENT -p "$SEND_TO_CLAUDE_PROMPT"'
+sh -c 'ts="send-$(date -u +%Y%m%d-%H%M%S)"; dir="${SEND_TO_CLAUDE_FOLDER}.worktrees/$ts"; git -C "$SEND_TO_CLAUDE_FOLDER" worktree add -b "$ts" "$dir" && cd "$dir" && exec claude -p "$SEND_TO_CLAUDE_PROMPT"'
 ```
 
 Здесь используются переменные окружения `SEND_TO_CLAUDE_*` (они не являются
-плейсхолдерами шаблона и остаются для shell). Можно также вызывать собственный
-скрипт-обёртку, передавая ему `$folder`, `$project`, `$prompt`, `$agent`,
-`$title`, `$image`. Рабочий каталог самого `send-to-claude` при запуске —
-`$folder`.
+плейсхолдерами шаблона и остаются для shell). Рабочий каталог самого
+`send-to-claude` при запуске — `$folder`.
 
 ### Миграция старых конфигов
 
-Старые ключи `worktree` и `worktree_pattern` при загрузке игнорируются и при
-следующем сохранении не записываются. Если старый `template` ссылается на
-`$worktree` или `${worktree}`, при загрузке он автоматически заменяется на
-`$folder`, поэтому существующие конфиги продолжают работать без ручной правки.
+При загрузке старый формат (глобальные `agent`/`template` и/или `[projects]` без
+`[agents]`/`[project_titles]`) автоматически мигрирует:
+
+- создаётся профиль агента `Default` с полной командой из старого `template`:
+  `$agent_json`/`${agent_json}` заменяются на JSON-массив argv из старого
+  `agent` (shell-подобный tokenizer), `$agent`/`${agent}` — на старую команду
+  агента как есть; если в шаблоне не было `$agent`, команда равна шаблону;
+- старые проекты `[projects] name = folder` становятся профилями
+  `{ name, folder, title: name }`;
+- `last_agent = Default`, `last_project` — первый проект или пустая строка;
+- старые `worktree`/`worktree_pattern` игнорируются, `$worktree`/`${worktree}`
+  заменяются на `$folder`.
+
+Новый формат (есть `[agents]` и/или `[project_titles]`, либо нет старых
+глобальных ключей) загружается как есть. После первого сохранения файл
+переписывается в новом формате.
 
 ## Горячая клавиша
 

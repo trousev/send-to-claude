@@ -18,6 +18,11 @@ fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     }
 }
 
+/// `~/.secrets` (used as a fallback for API keys).
+pub fn secrets_path() -> PathBuf {
+    home_dir().join(".secrets")
+}
+
 /// `$XDG_CONFIG_HOME/send-to-claude` (default `~/.config/send-to-claude`).
 pub fn config_dir() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", ".config").join("send-to-claude")
@@ -112,5 +117,6 @@ mod tests {
     fn config_and_data_paths_end_with_app_name() {
         assert!(config_path().ends_with("send-to-claude/config.toml"));
         assert!(shots_dir().ends_with("send-to-claude/shots"));
+        assert!(secrets_path().ends_with(".secrets"));
     }
 }

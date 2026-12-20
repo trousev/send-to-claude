@@ -94,29 +94,51 @@ external orchestrator or the user launch template.
      verification (typing, selection, mouse drag/double-click, clipboard,
      undo/redo, Ctrl+Enter launch).
 
-## UX flow
+8. **Phase B1: core model (profiles + AI metadata) — DONE**
+   - Config model replaced inline `agent`/`template`/project tuples with
+     ordered `AgentProfile { name, command }` and
+     `ProjectProfile { name, folder, title }`; adds `api_key`, `last_agent`,
+     `last_project`; new `[agents]`, `[projects]`, `[project_titles]` format
+     with quoted/escaped keys round-tripping spaces/Cyrillic/`#`/`=`/quotes.
+   - Legacy config migration on load: `agent`/`template` → `Default` profile
+     with `$agent` and `$agent_json` (JSON argv array) inlined; old projects
+     get `title = name`; `last_*` initialized; old worktree keys ignored.
+   - Config helpers: agent/project names, get/upsert/remove, selection with
+     fallback, atomic save validation, API key precedence
+     (`api_key` → `DEEPINFRA_API_KEY` env → `~/.secrets`, testable path helper).
+   - Template context: project/folder/title/prompt/problem_title/branch_name/image
+     with shell-quoted and `_json` variants; removed `$agent`, `$agent_json`
+     and `SEND_TO_CLAUDE_AGENT`; added PROBLEM_TITLE/BRANCH_NAME env vars.
+   - `ai.rs`: one-shot DeepInfra vision call via `curl` (no new crates),
+     hand-rolled JSON parser/base64/request builder, robust content extraction
+     (fences/prose/unicode escapes), branch slug sanitization + title fallback,
+     `encode_png_bytes`; live HTTP test verified latency ~1.9 s.
+   - CLI `--dry-run` uses selected/new profiles with `--agent`, `--project`,
+     `--problem-title`, `--branch-name`; README/PLAN core docs updated.
+   - UI settings/form screens are deferred to phase B2; old form adapted
+     minimally to compile and keep launching roughly working.
+
+## UX flow (target; UI screens are phase B2)
 
 1. Global hotkey launches `send-to-claude`.
 2. App immediately captures the full screen via portal (blocking; ~fast).
 3. Fullscreen overlay shows frozen screen with dimming and crosshair/selection.
 4. On mouse-up, crop selection (image is saved later, on successful Start, to
    `<data>/shots/shot-YYYYMMDD-HHMMSS.png`).
-5. Form window:
-   - preview of cropped selection;
-   - project name and folder (choose existing config project, or type folder
-     and derive project name from its basename);
-   - prompt textarea;
-   - agent command (default from config);
-   - launch template (default from config).
+5. Form window exposes exactly three choices: **Agent profile**, **Project
+   profile**, **Prompt** (profiles configured beforehand in settings, last used
+   preselected). Old form remains until B2 replaces it.
 6. "Start":
-   - validate project name, folder (exists and is a directory), agent and
-     template;
-   - resolve/create project entry;
+   - validate folder exists and is a directory;
    - save shot via `save_shot`;
-   - `render_prompt(user_prompt, shot_path)`, `expand_template`, `launch`
-     (cwd = `$folder`); worktree creation, if desired, happens inside the
-     template or an external orchestrator.
-7. Exit the app; the terminal with the agent is now running.
+   - generate AI metadata once via DeepInfra: `generate_problem_meta(key, png,
+     raw_user_prompt)` → `problem_title`, `branch_name` (raw user prompt is
+     passed before `render_prompt` appends the screenshot path);
+   - `render_prompt(user_prompt, shot_path)`, `expand_template(agent.command,
+     ctx)`, `launch` (cwd = `$folder`); worktree creation, if desired, happens
+     inside the profile command or an external orchestrator;
+   - update `last_agent`/`last_project` and save config best-effort.
+7. Exit the app; the terminal/agent is now running.
 
 Global hotkey (GNOME): Settings -> Keyboard -> Custom Shortcuts -> add command
 `/path/to/send-to-claude` bound to a spare shortcut. GNOME runs it on the
@@ -126,17 +148,23 @@ may appear the first time).
 ## Module map (`src/`)
 
 - `lib.rs` — re-exports core modules for the UI binary.
-- `config.rs` — `Config` load/save/parse; defaults; projects as ordered
-  `Vec<(String, String)>`; project lookup/upsert/find-or-create helpers.
-- `paths.rs` — `config_dir`, `config_path`, `data_dir`, `shots_dir`,
-  `font_candidates`, `find_font`.
+- `config.rs` — `Config` load/parse/to_text/atomic save; `AgentProfile`,
+  `ProjectProfile`; legacy migration; last-selection and profile CRUD helpers;
+  API key resolution (`api_key` → env → `~/.secrets`) and secrets parser.
+- `ai.rs` — DeepInfra one-shot metadata via `curl`; hand-rolled JSON parser,
+  base64, request builder, response/content extraction, branch slugify,
+  `ProblemMeta`, `generate_problem_meta`, `parse_problem_meta`.
+- `paths.rs` — `config_dir`, `config_path`, `secrets_path`, `data_dir`,
+  `shots_dir`, `font_candidates`, `find_font`.
 - `timeutil.rs` — UTC `YYYYMMDD-HHMMSS` formatting from `SystemTime`,
   Unix seconds/nanos (no chrono).
 - `screenshot.rs` — portal capture, URI percent decoding, PNG decode.
 - `image.rs` — `RgbaImage`, `decode_png`, `load_png`, `save_png`,
-  `crop_rect`, `scale_bilinear`, `scale_nearest`, `save_shot`.
+  `encode_png_bytes`, `crop_rect`, `scale_bilinear`, `scale_nearest`,
+  `save_shot`.
 - `template.rs` — `LaunchContext`, `render_prompt`, `shell_quote`,
-  `expand_template`, `launch`.
+  `json_escape_content`, `shell_single_quote_content`, `tokenize_agent`,
+  `agent_argv_json`, `expand_template`, `launch`.
 - `main.rs` — thin CLI: argument parsing + dispatch to CLI helpers or `ui::run`.
 - `ui/mod.rs` — GUI entry (`UiOptions`, capture/load, `--select`, run overlay →
   form).
@@ -149,17 +177,17 @@ may appear the first time).
   text rendering/measuring.
 - `ui/selection.rs` — fullscreen overlay state machine, dim/bright redraws,
   coordinate mapping, hint.
-- `ui/form.rs` — form layout, rendering, hit-testing, popups (project dropdown,
-  directory picker), editing/shortcuts, start/validation/launch logic.
+- `ui/form.rs` — legacy form layout/render/editing, minimally adapted in B1;
+  settings + three-choice form pending B2.
 
 ## Placeholders
 
 Available in the launch template as `$name` or `${name}`. Regular values are
-single-quoted shell-escaped except `$agent`, which is inserted raw so it may
-include flags (e.g. `claude --dangerously-skip-permissions`). Unknown
-variables such as `$HOME` are left untouched. `$name` requires a boundary
-after the name (not alphanumeric/`_`); use `${name}` when concatenating.
-Longer names (`*_json`) are matched before short prefixes.
+single-quoted shell-escaped. Unknown variables such as `$HOME` are left
+untouched. `$name` requires a boundary after the name (not alphanumeric/`_`);
+use `${name}` when concatenating. Longer names (`*_json`) are matched before
+short prefixes. Removed legacy placeholders `$agent`, `$agent_json`, `$worktree`
+(and braced forms) are no longer expanded.
 
 JSON placeholders (`*_json`) substitute JSON string **content** without
 surrounding quotes, escaped per RFC 8259 (`"`, `\`, `\b`, `\f`, `\n`, `\r`,
@@ -168,26 +196,22 @@ single-quote-shell-safe: every `'` becomes `'\''` for a context already inside
 a single-quoted shell string. Use them inside single-quoted JSON, e.g.
 `herdr-app do 'worktree.new {"repo":"$folder_json","task":"$prompt_json"}'`
 (not double-quoted shell strings, no extra quotes around the placeholder).
-`$agent_json` substitutes a complete JSON array of argv tokens (no outer
-quotes) from shell-like splitting of the agent command (whitespace, single and
-double quotes, backslash escapes; unbalanced quotes/empty argv are errors).
-Its JSON text is also `'` → `'\''` shell-safe inside single-quoted JSON, so an
-apostrophe in an agent arg stays valid JSON after shell parsing. Write it as
-`"argv":$agent_json`.
 
 | Placeholder | Value | Quoting / context |
 |---|---|---|
-| `$project` | project name | shell-quoted |
-| `$folder` | repository folder | shell-quoted |
+| `$project` | project profile name | shell-quoted |
+| `$folder` | project folder / launch cwd | shell-quoted |
+| `$title` | project profile title | shell-quoted |
 | `$prompt` | rendered prompt (may contain newlines) | shell-quoted |
-| `$agent` | agent command | **raw** (trusted, non-empty required) |
-| `$title` | window title | shell-quoted |
+| `$problem_title` | AI human-readable problem title | shell-quoted |
+| `$branch_name` | AI branch slug (`[a-z0-9-]`) | shell-quoted |
 | `$image` | screenshot file path | shell-quoted |
 | `$folder_json` | folder as JSON string content, no quotes | inside single-quoted JSON |
 | `$project_json` | project name as JSON string content, no quotes | inside single-quoted JSON |
+| `$title_json` | project title as JSON string content, no quotes | inside single-quoted JSON |
 | `$prompt_json` | prompt as JSON string content, no quotes | inside single-quoted JSON |
-| `$agent_json` | full JSON array of agent argv tokens | inside single-quoted JSON, no outer quotes |
-| `$title_json` | title as JSON string content, no quotes | inside single-quoted JSON |
+| `$problem_title_json` | problem title as JSON string content, no quotes | inside single-quoted JSON |
+| `$branch_name_json` | branch slug as JSON string content, no quotes | inside single-quoted JSON |
 | `$image_json` | screenshot path as JSON string content, no quotes | inside single-quoted JSON |
 
 Prompt rendering (`render_prompt`): trims user prompt; if non-empty and image
@@ -195,7 +219,8 @@ path present appends `\n\nScreenshot: <path>`; if empty uses
 `Look at the screenshot and fix the issue shown.` plus the same suffix when
 an image path is present.
 
-Launch sets environment variables `SEND_TO_CLAUDE_{PROJECT,FOLDER,PROMPT,AGENT,TITLE,IMAGE}`,
+Launch sets environment variables
+`SEND_TO_CLAUDE_{PROJECT,FOLDER,TITLE,PROMPT,PROBLEM_TITLE,BRANCH_NAME,IMAGE}`,
 runs `sh -c <expanded>` with cwd `folder`, stdin/stdout/stderr redirected to
 `/dev/null`, and returns the spawned child.
 
@@ -206,59 +231,94 @@ Path: `$XDG_CONFIG_HOME/send-to-claude/config.toml` (default
 no serde/toml dependencies.
 
 ```text
-# comments at line start
-agent = claude
-template = gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt
+# send-to-claude config
+api_key =
+last_agent = Claude
+last_project = icarus
+
+[agents]
+Claude = gnome-terminal --title $title --working-directory $folder -- claude -p $prompt
 
 [projects]
-myproject = /home/trousev/src/myproject
+icarus = /home/trousev/src/icarus
+
+[project_titles]
+icarus = Icarus
 ```
 
 - Split key/value on first `=`; trim both. Optional surrounding double quotes
   with `\"`, `\\`, `\n`, `\r`, `\t` escapes. `#` only starts a comment at line
   start. Blank lines ignored. Invalid lines ignored.
-- `[projects]`: project name -> folder; duplicate names update in place,
-  preserving order. Unknown sections/keys are ignored on load and not
-  preserved on save (known settings are rewritten with a header). Legacy
-  `worktree` / `worktree_pattern` keys are ignored; legacy `$worktree` /
-  `${worktree}` references in `template` are migrated to `$folder` on load.
-- Project names may be quoted/escaped symmetrically (`=`, leading `#`, spaces,
-  Cyrillic); validation rejects empty/untrimmed/control names in UI and save.
+- `[agents]`: profile name -> full command. `[projects]`: profile name ->
+  folder. `[project_titles]`: profile name -> user title (defaults to name).
+  Duplicate keys update in place, preserving order. Unknown sections/keys are
+  ignored on load and not preserved on save.
+- Fresh defaults: one `Claude` profile with the GNOME terminal command, empty
+  projects, `last_agent = Claude`, `last_project = ""`, `api_key = ""`.
+- `Config::selected_agent/selected_project` return last if present else first;
+  remove of selected profile falls back to first remaining or `""`.
+- API key precedence: non-empty `api_key`, non-empty `DEEPINFRA_API_KEY` env,
+  `DEEPINFRA_API_KEY=...` in `~/.secrets` (quotes/whitespace stripped; other
+  keys not read); otherwise `None`.
+- Legacy migration on load: old top-level `agent`/`template` (or `[projects]`
+  without `[agents]`/`[project_titles]`) creates profile `Default` with old
+  template where `$agent_json`/`${agent_json}` become the shell-safe JSON argv
+  array from the old agent command and `$agent`/`${agent}` become the old agent
+  raw; old projects get `{name, folder, title: name}`; `last_*` initialized;
+  `worktree`/`worktree_pattern` ignored and `$worktree`/`${worktree}` → `$folder`.
+- Profile names may be quoted/escaped symmetrically (`=`, leading `#`, spaces,
+  Cyrillic, quotes); validation rejects empty/untrimmed/control names in UI and
+  `Config::save`.
 - `Config::save` creates parent directories and writes atomically (temp file +
   rename); loading never writes.
 
+## AI metadata (DeepInfra)
+
+`ai::generate_problem_meta(api_key, screenshot_png, user_prompt)` makes one
+HTTP request through the system `curl` binary (runtime dependency, not a Cargo
+crate; 60 s timeout) to
+`https://api.deepinfra.com/v1/openai/chat/completions`, model
+`deepseek-ai/DeepSeek-V4.1-Flash`, `reasoning_effort: "low"`, `temperature: 0.2`,
+`max_tokens: 1024`. The single user message has a text instruction plus the
+screenshot as `data:image/png;base64,...`; the raw user prompt (without
+screenshot path) is included. The instruction asks for ONLY a JSON object with
+`problem_title` (short English Title Case) and `branch_name` (lowercase
+kebab-case slug). Response parsing handles nested JSON/escapes/Unicode, code
+fences and surrounding prose; missing/invalid branch names are sanitized or
+derived via `slugify_branch` (fallback `bug-fix`, max 64 chars, `[a-z0-9-]`).
+Errors never include the API key; a missing curl gives a clear message.
+
 ## Интеграция с Herdr (worktree.new)
 
-Default template remains the generic terminal launcher. For the real external
-orchestrator Herdr CLI, use this ready-to-use config (no Herdr-specific code in
-the app; it is generic template support):
+Default profile remains the generic terminal launcher. For the external
+orchestrator Herdr CLI, use a full command profile such as:
 
-```text
-agent = limited 4G 2CPU -- pi
-template = herdr-app do 'worktree.new {"repo":"$folder_json","name":"$project_json","argv":$agent_json,"task":"$prompt_json"}'
+```toml
+[agents]
+Herdr Pi = herdr-app do 'worktree.new {"repo":"$folder_json","name":"$problem_title_json","branch":"$branch_name_json","argv":["limited","4G","2CPU","--","pi"],"task":"$prompt_json"}'
 ```
 
-- `repo` = `$folder_json` (Herdr expands `~`); `name` = `$project_json` (space
-  title and branch slug); optional `"folder":"Common"` may be added inside the
-  JSON for a sidebar folder.
-- `$agent_json` splits the agent string shell-like into a JSON argv array:
-  `limited 4G 2CPU -- pi` → `["limited","4G","2CPU","--","pi"]`.
+- `repo` = `$folder_json` (Herdr expands `~`); `name`/`branch` can use the AI
+  `$problem_title_json` / `$branch_name_json` (or `$project_json`/`$title_json`);
+  optional `"folder":"Common"` may be added inside the JSON for a sidebar folder.
+- `argv` is the complete JSON array stored directly in the profile command
+  (legacy configs containing `$agent_json` are migrated by inlining it).
 - `task` = `$prompt_json`, which includes `\n\nScreenshot: <path>` when an
   image is passed (via `render_prompt`).
 - JSON placeholders return string content without outer quotes and are safe
-  inside a single-quoted shell JSON document; write `"key":"$prompt_json"` and
-  `"argv":$agent_json` (the latter is already an array). Do not use
-  double-quoted shell strings for the JSON document.
+  inside a single-quoted shell JSON document; do not use double-quoted shell
+  strings for the JSON document.
 - `herdr-app do` returns immediately and Herdr creates the worktree/space/agent
   asynchronously; `send-to-claude` exits immediately after spawning it.
 
 ## Worktrees (external)
 
 Built-in worktree creation is out of scope and intentionally removed. Users who
-want a worktree create it in their launch template or through an external
+want a worktree create it in their agent profile command or through an external
 orchestrator (such as Herdr above); `send-to-claude` launches with cwd
-`$folder` and exposes `$project`, `$folder`, `$prompt`, `$agent`, `$title`,
-`$image` plus the `*_json` variants (and matching `SEND_TO_CLAUDE_*` env vars).
+`$folder` and exposes `$project`, `$folder`, `$title`, `$prompt`,
+`$problem_title`, `$branch_name`, `$image` plus the `*_json` variants (and
+matching `SEND_TO_CLAUDE_*` env vars).
 
 ## Screenshot details
 
@@ -275,13 +335,19 @@ orchestrator (such as Herdr above); `send-to-claude` launches with cwd
 
 ## Testing strategy
 
-- Unit tests (`cargo test`): config parsing/round-trip/order/quotes/project
-  helpers; tiny in-memory PNG encode/decode for RGBA/RGB/gray/gray-alpha;
-  crop clamping; scaling; prompt rendering; shell quoting/expansion including
-  spaces, quotes, `$`, newlines, unknown vars and shell-safety; JSON
-  placeholders, shell single-quote escaping, agent argv tokenizer and Herdr
-  `worktree.new` round-trip through `sh` without injection; URI decoding;
-  config legacy worktree migration; launch cwd/env; UI focus/layout/hit tests.
+- Unit tests (`cargo test`): config parsing/round-trip/order/quotes/special
+  profile names (spaces/Cyrillic/`=`/`#`/quotes); legacy migration including
+  Herdr `$agent_json` inlining; last-selection fallback; API key precedence and
+  secrets parsing with temp files; template placeholder expansion (including
+  `problem_title`/`branch_name` and `_json` variants) and Herdr round-trip
+  through `sh` without injection; AI JSON parser/base64/request body/response
+  extraction, fences/prose/unicode, slugify and error cases; tiny in-memory PNG
+  encode/decode for RGBA/RGB/gray/gray-alpha and `encode_png_bytes`; crop
+  clamping; scaling; prompt rendering; shell quoting; launch cwd/env; URI
+  decoding; legacy worktree migration; UI focus/layout/hit tests.
+- Live HTTP (manual, not unit): `generate_problem_meta` with a small generated
+  PNG and sample bug prompt resolved key via `Config::resolve_api_key`; verified
+  one-shot response in ~1.9 s with valid `problem_title` + `branch_name`.
 - Manual/CLI: `cargo run -- --capture /tmp/shot.png` verifies live portal
   capture (expect 3840x2160 PNG on this machine, no leftover file in
   `~/Изображения`); `--screenshot` verifies PNG loading;

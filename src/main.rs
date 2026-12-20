@@ -26,8 +26,10 @@ struct Args {
     help: bool,
     version: bool,
     project: Option<String>,
+    agent: Option<String>,
     prompt: Option<String>,
-    title: Option<String>,
+    problem_title: Option<String>,
+    branch_name: Option<String>,
     select: Option<String>,
 }
 
@@ -56,8 +58,10 @@ fn parse_args() -> Result<Args, String> {
                 args.capture = Some(PathBuf::from(take_value("--capture")?))
             }
             "--project" => args.project = Some(take_value("--project")?),
+            "--agent" => args.agent = Some(take_value("--agent")?),
             "--prompt" => args.prompt = Some(take_value("--prompt")?),
-            "--title" => args.title = Some(take_value("--title")?),
+            "--problem-title" => args.problem_title = Some(take_value("--problem-title")?),
+            "--branch-name" => args.branch_name = Some(take_value("--branch-name")?),
             "--select" => args.select = Some(take_value("--select")?),
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -87,9 +91,11 @@ fn print_help() {
          \t--capture <out.png>        Capture the screen via portal to a PNG and exit\n\
          \t--print-config             Print the effective config and exit\n\
          \t--dry-run                  CLI mode: print selected data and expanded command, do not launch\n\
-         \t--project <name>           Project for --dry-run\n\
+         \t--project <name>           Project profile for --dry-run (default: last used)\n\
+         \t--agent <name>             Agent profile for --dry-run (default: last used)\n\
          \t--prompt <text>            Prompt for --dry-run\n\
-         \t--title <title>            Window title for --dry-run\n\
+         \t--problem-title <title>    AI problem title for --dry-run\n\
+         \t--branch-name <name>       Branch slug for --dry-run\n\
          \n\
          HOTKEY:\n\
          \tThe app has no built-in global hotkey. Bind a GNOME custom shortcut\n\
@@ -103,42 +109,61 @@ fn print_help() {
 fn dry_run(args: &Args, cfg_path: &Path) -> Result<(), String> {
     let cfg = Config::load(cfg_path);
     println!("config: {}", cfg_path.display());
-    let Some(project) = args.project.as_deref() else {
+    let Some(project_name) = args.project.as_deref() else {
+        println!("agents: {}", cfg.agents.len());
+        for agent in &cfg.agents {
+            println!("  {} = {}", agent.name, agent.command);
+        }
         println!("projects: {}", cfg.projects.len());
-        for (name, folder) in &cfg.projects {
-            println!("  {name} = {folder}");
+        for project in &cfg.projects {
+            println!(
+                "  {} = {} (title: {})",
+                project.name, project.folder, project.title
+            );
         }
         println!("dry-run: no --project selected; nothing to expand");
         return Ok(());
     };
-    let folder = cfg
-        .get_project(project)
-        .ok_or_else(|| format!("project '{project}' not found in {}", cfg_path.display()))?
-        .to_string();
+    let project = cfg.get_project(project_name).ok_or_else(|| {
+        format!(
+            "project '{project_name}' not found in {}",
+            cfg_path.display()
+        )
+    })?;
+    let agent = match args.agent.as_deref() {
+        Some(name) => cfg
+            .get_agent(name)
+            .ok_or_else(|| format!("agent '{name}' not found in {}", cfg_path.display()))?,
+        None => cfg
+            .selected_agent()
+            .ok_or_else(|| "no agent profiles in config".to_string())?,
+    };
     let image = args
         .screenshot
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let title = args
-        .title
-        .clone()
-        .unwrap_or_else(|| format!("send-to-claude: {project}"));
     let prompt = render_prompt(args.prompt.as_deref().unwrap_or(""), &image);
+    let problem_title = args.problem_title.clone().unwrap_or_default();
+    let branch_name = args.branch_name.clone().unwrap_or_default();
     let ctx = LaunchContext {
-        project: project.to_string(),
-        folder,
+        project: project.name.clone(),
+        folder: project.folder.clone(),
+        title: project.title.clone(),
         prompt,
-        agent: cfg.agent.clone(),
-        title,
+        problem_title,
+        branch_name,
         image,
     };
+    println!("agent: {}", agent.name);
     println!("project: {}", ctx.project);
     println!("folder: {}", ctx.folder);
     println!("title: {}", ctx.title);
+    println!("problem_title: {}", ctx.problem_title);
+    println!("branch_name: {}", ctx.branch_name);
     println!("image: {}", ctx.image);
     println!("prompt: {}", ctx.prompt.replace('\n', "\\n"));
-    let expanded = expand_template(&cfg.template, &ctx)?;
+    let expanded = expand_template(&agent.command, &ctx)?;
     println!("command: {expanded}");
     Ok(())
 }

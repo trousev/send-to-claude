@@ -1082,9 +1082,9 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
 
     // Template placeholders hint.
     for (i, line) in [
-        "Плейсхолдеры: $folder $project $prompt $agent $title $image",
-        "JSON (внутри '...'): $folder_json $project_json $prompt_json $agent_json $title_json $image_json",
-        "Обычные — shell-экранированы, $agent как есть; JSON — без внешних кавычек, $agent_json — массив argv.",
+        "Плейсхолдеры: $folder $project $title $prompt $problem_title $branch_name $image",
+        "JSON (внутри '...'): $folder_json $project_json $title_json $prompt_json $problem_title_json $branch_name_json $image_json",
+        "Обычные — shell-экранированы; JSON — без внешних кавычек, внутри одинарных кавычек shell.",
     ]
     .iter()
     .enumerate()
@@ -1228,9 +1228,11 @@ fn draw_dropdown(
     let scroll = dd.scroll.min(max_scroll);
     for vis_i in 0..visible {
         let idx = scroll + vis_i;
-        let Some((name, folder)) = config.projects.get(idx) else {
+        let Some(project) = config.projects.get(idx) else {
             break;
         };
+        let name = &project.name;
+        let folder = &project.folder;
         let row = Rect::new(
             list.x,
             list.y + vis_i as i32 * row_h,
@@ -1792,15 +1794,12 @@ fn attempt_start(
         redraw(x11, res, canvas, view, state, config)?;
         return Ok(StartResult::Stay);
     }
-    let agent = state.agent.text().trim().to_string();
-    if agent.is_empty() {
-        state.set_message_error("Укажите команду агента.");
-        redraw(x11, res, canvas, view, state, config)?;
-        return Ok(StartResult::Stay);
-    }
-    let template = state.template.text().trim().to_string();
+    let mut template = state.template.text().trim().to_string();
     if template.is_empty() {
-        state.set_message_error("Укажите шаблон запуска.");
+        template = state.agent.text().trim().to_string();
+    }
+    if template.is_empty() {
+        state.set_message_error("Укажите команду профиля агента.");
         redraw(x11, res, canvas, view, state, config)?;
         return Ok(StartResult::Stay);
     }
@@ -1815,12 +1814,18 @@ fn attempt_start(
     let image_str = image_path.display().to_string();
 
     let prompt = render_prompt(state.prompt.text(), &image_str);
+    let project_title = config
+        .get_project(&project)
+        .map(|p| p.title.clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| project.clone());
     let ctx = LaunchContext {
         project: project.clone(),
         folder: folder.clone(),
+        title: project_title.clone(),
         prompt,
-        agent: agent.clone(),
-        title: format!("send-to-claude: {project}"),
+        problem_title: String::new(),
+        branch_name: String::new(),
         image: image_str,
     };
     if let Err(e) = expand_template(&template, &ctx) {
@@ -1829,9 +1834,16 @@ fn attempt_start(
         return Ok(StartResult::Stay);
     }
 
-    config.agent = agent;
-    config.template = template.clone();
-    config.upsert_project(&project, &folder);
+    let agent_name = config
+        .selected_agent()
+        .map(|a| a.name.clone())
+        .unwrap_or_default();
+    if !agent_name.is_empty() {
+        config.upsert_agent(&agent_name, &template);
+        config.set_last_agent(&agent_name);
+    }
+    config.upsert_project(&project, &folder, &project_title);
+    config.set_last_project(&project);
     if let Err(e) = config.save(cfg_path) {
         eprintln!("warning: failed to save config {}: {e}", cfg_path.display());
     }
@@ -1914,13 +1926,28 @@ pub fn run_form(
     };
 
     let mut config = Config::load(cfg_path);
+    let initial_project = config.selected_project().cloned();
+    let initial_agent_command = config
+        .selected_agent()
+        .map(|a| a.command.clone())
+        .unwrap_or_default();
     let mut state = FormState {
-        project: TextEdit::new(""),
-        folder: TextEdit::new(""),
+        project: TextEdit::new(
+            initial_project
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+        ),
+        folder: TextEdit::new(
+            initial_project
+                .as_ref()
+                .map(|p| p.folder.clone())
+                .unwrap_or_default(),
+        ),
         prompt: TextEdit::new(""),
-        agent: TextEdit::new(config.agent.clone()),
-        template: TextEdit::new(config.template.clone()),
-        auto_project: true,
+        agent: TextEdit::new(initial_agent_command.clone()),
+        template: TextEdit::new(initial_agent_command),
+        auto_project: initial_project.is_none(),
         focus: Some(Field::Prompt),
         hover: Hover::None,
         message: None,
@@ -2452,11 +2479,9 @@ pub fn run_form(
                                     let rel = (my - list_y) / row_h;
                                     if rel >= 0 && (rel as usize) < visible {
                                         let idx = scroll + rel as usize;
-                                        if let Some((name, folder)) =
-                                            config.projects.get(idx).cloned()
-                                        {
-                                            state.project.set_text(name);
-                                            state.folder.set_text(folder);
+                                        if let Some(project) = config.projects.get(idx).cloned() {
+                                            state.project.set_text(project.name);
+                                            state.folder.set_text(project.folder);
                                             state.auto_project = false;
                                             state.focus = Some(Field::Project);
                                         }

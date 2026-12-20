@@ -3,6 +3,7 @@
 //!
 //! The X11 GUI lives in the binary crate and builds on these modules.
 
+pub mod ai;
 pub mod config;
 pub mod image;
 pub mod paths;

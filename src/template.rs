@@ -1,12 +1,10 @@
 //! Prompt rendering, shell-safe template expansion and process launching.
 //!
-//! Template placeholders are `$name` or `${name}`. Every value is wrapped in
-//! single quotes (shell-escaped), except `$agent`, which is inserted raw so it
-//! may carry flags such as `--dangerously-skip-permissions`. The `*_json`
-//! placeholders provide JSON string content (without surrounding quotes) that
-//! is also safe inside a single-quoted shell string; `$agent_json` is a complete
-//! JSON array of argv tokens (without outer quotes). Unknown variables are left
-//! untouched so shell variables like `$HOME` continue to work.
+//! Template placeholders are `$name` or `${name}`. Every string value is
+//! wrapped in single quotes (shell-escaped). The `*_json` placeholders provide
+//! JSON string content (without surrounding quotes) that is also safe inside a
+//! single-quoted shell string. Unknown variables are left untouched so shell
+//! variables like `$HOME` continue to work.
 
 use std::process::{Child, Command, Stdio};
 
@@ -15,14 +13,18 @@ const DEFAULT_EMPTY_PROMPT: &str = "Look at the screenshot and fix the issue sho
 /// Data needed to render a launch command.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchContext {
+    /// Project profile name.
     pub project: String,
     /// Project folder (also used as the launch working directory).
     pub folder: String,
-    /// User prompt (without the screenshot suffix).
-    pub prompt: String,
-    /// Agent command line, inserted raw into the template.
-    pub agent: String,
+    /// Project profile title.
     pub title: String,
+    /// Rendered prompt (user text plus screenshot suffix, if present).
+    pub prompt: String,
+    /// AI-generated human-readable problem title.
+    pub problem_title: String,
+    /// AI-generated branch slug.
+    pub branch_name: String,
     /// Screenshot file path (may be empty).
     pub image: String,
 }
@@ -60,24 +62,26 @@ pub fn shell_quote(value: &str) -> String {
 
 // Longer names first so `$prompt_json` is not shadowed by a shorter prefix
 // (boundary checks also prevent that, but ordering makes the intent explicit).
-const PLACEHOLDERS: [&str; 12] = [
+const PLACEHOLDERS: [&str; 14] = [
+    "problem_title_json",
+    "branch_name_json",
     "project_json",
     "folder_json",
     "prompt_json",
-    "agent_json",
     "title_json",
     "image_json",
+    "problem_title",
+    "branch_name",
     "project",
     "folder",
     "prompt",
-    "agent",
     "title",
     "image",
 ];
 
 /// Escape string content for JSON per RFC 8259 (no surrounding quotes).
 /// Non-ASCII UTF-8 is kept as-is.
-fn json_escape_content(value: &str) -> String {
+pub fn json_escape_content(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -100,7 +104,7 @@ fn json_escape_content(value: &str) -> String {
 
 /// Escape content for a value already inside a shell single-quoted string.
 /// Only `'` needs escaping; no outer quotes are added.
-fn shell_single_quote_content(value: &str) -> String {
+pub fn shell_single_quote_content(value: &str) -> String {
     value.replace('\'', "'\\''")
 }
 
@@ -113,7 +117,7 @@ fn json_placeholder(value: &str) -> String {
 /// Split an agent command into shell-like argv tokens. Supports whitespace,
 /// single quotes, double quotes and backslash escapes. Does not expand
 /// variables or globs.
-fn split_agent_argv(input: &str) -> Result<Vec<String>, String> {
+pub fn tokenize_agent(input: &str) -> Result<Vec<String>, String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         None,
@@ -199,8 +203,8 @@ fn split_agent_argv(input: &str) -> Result<Vec<String>, String> {
 
 /// Build a complete JSON array of argv strings, then make it safe inside a
 /// shell single-quoted JSON document (apostrophes become `'\''`).
-fn agent_argv_json(agent: &str) -> Result<String, String> {
-    let argv = split_agent_argv(agent)?;
+pub fn agent_argv_json(agent: &str) -> Result<String, String> {
+    let argv = tokenize_agent(agent)?;
     let mut json = String::from("[");
     for (i, token) in argv.iter().enumerate() {
         if i > 0 {
@@ -218,28 +222,24 @@ fn placeholder_value(name: &str, ctx: &LaunchContext) -> Result<Option<String>, 
     Ok(Some(match name {
         "project" => shell_quote(&ctx.project),
         "folder" => shell_quote(&ctx.folder),
-        "prompt" => shell_quote(&ctx.prompt),
-        "agent" => ctx.agent.clone(),
         "title" => shell_quote(&ctx.title),
+        "prompt" => shell_quote(&ctx.prompt),
+        "problem_title" => shell_quote(&ctx.problem_title),
+        "branch_name" => shell_quote(&ctx.branch_name),
         "image" => shell_quote(&ctx.image),
         "project_json" => json_placeholder(&ctx.project),
         "folder_json" => json_placeholder(&ctx.folder),
-        "prompt_json" => json_placeholder(&ctx.prompt),
-        "agent_json" => agent_argv_json(&ctx.agent)?,
         "title_json" => json_placeholder(&ctx.title),
+        "prompt_json" => json_placeholder(&ctx.prompt),
+        "problem_title_json" => json_placeholder(&ctx.problem_title),
+        "branch_name_json" => json_placeholder(&ctx.branch_name),
         "image_json" => json_placeholder(&ctx.image),
         _ => return Ok(None),
     }))
 }
 
 /// Expand a launch template for `ctx`.
-///
-/// Errors if the agent is empty (when the template references it or in
-/// general: launching without an agent is never useful).
 pub fn expand_template(template: &str, ctx: &LaunchContext) -> Result<String, String> {
-    if ctx.agent.trim().is_empty() {
-        return Err("agent command is empty; set `agent` in the config".to_string());
-    }
     let mut out = String::with_capacity(template.len() + 64);
     let bytes = template.as_bytes();
     let mut i = 0;
@@ -314,9 +314,10 @@ pub fn launch(ctx: &LaunchContext, template: &str) -> Result<Child, String> {
         .stderr(Stdio::null());
     cmd.env("SEND_TO_CLAUDE_PROJECT", &ctx.project)
         .env("SEND_TO_CLAUDE_FOLDER", &ctx.folder)
-        .env("SEND_TO_CLAUDE_PROMPT", &ctx.prompt)
-        .env("SEND_TO_CLAUDE_AGENT", &ctx.agent)
         .env("SEND_TO_CLAUDE_TITLE", &ctx.title)
+        .env("SEND_TO_CLAUDE_PROMPT", &ctx.prompt)
+        .env("SEND_TO_CLAUDE_PROBLEM_TITLE", &ctx.problem_title)
+        .env("SEND_TO_CLAUDE_BRANCH_NAME", &ctx.branch_name)
         .env("SEND_TO_CLAUDE_IMAGE", &ctx.image);
 
     cmd.spawn()
@@ -331,9 +332,10 @@ mod tests {
         LaunchContext {
             project: "my project".into(),
             folder: "/home/me/src/my project".into(),
-            prompt: "fix it's $HOME `x`\nsecond line".into(),
-            agent: "claude --dangerously-skip-permissions".into(),
             title: "my project — fix".into(),
+            prompt: "fix it's $HOME `x`\nsecond line".into(),
+            problem_title: "Red Color Is Not Really Red".into(),
+            branch_name: "red-color-is-not-really-red".into(),
             image: "/tmp/shot.png".into(),
         }
     }
@@ -365,17 +367,17 @@ mod tests {
     #[test]
     fn expand_all_placeholders_and_forms() {
         let c = ctx();
-        let tpl =
-            "title=$title folder=$folder proj=${project} agent=$agent image=$image prompt=$prompt";
+        let tpl = "title=$title folder=$folder proj=${project} image=$image prompt=$prompt problem=$problem_title branch=$branch_name";
         let out = expand_template(tpl, &c).unwrap();
         let expected = format!(
-            "title='{}' folder='{}' proj='{}' agent={} image='{}' prompt='{}'",
+            "title='{}' folder='{}' proj='{}' image='{}' prompt='{}' problem='{}' branch='{}'",
             c.title,
             c.folder,
             c.project,
-            c.agent,
             c.image,
             c.prompt.replace('\'', "'\\''"),
+            c.problem_title,
+            c.branch_name,
         );
         assert_eq!(out, expected);
         // Prompt with spaces/quotes/newlines/$ survives shell quoting.
@@ -386,24 +388,19 @@ mod tests {
     fn unknown_vars_are_left_untouched_and_boundaries_respected() {
         let c = ctx();
         let out = expand_template(
-            "echo $HOME $promptX ${nope} $1 $$ $worktree $branch $title",
+            "echo $HOME $promptX ${nope} $1 $$ $worktree $branch $agent $agent_json ${agent} $title",
             &c,
         )
         .unwrap();
         assert_eq!(
             out,
             format!(
-                "echo $HOME $promptX ${{nope}} $1 $$ $worktree $branch '{}'",
+                "echo $HOME $promptX ${{nope}} $1 $$ $worktree $branch $agent $agent_json ${{agent}} '{}'",
                 c.title
             )
         );
-    }
-
-    #[test]
-    fn empty_agent_is_an_error() {
-        let mut c = ctx();
-        c.agent = "  ".into();
-        assert!(expand_template("$agent -p $prompt", &c).is_err());
+        let out = expand_template("$problem_titleX $branch_nameX", &c).unwrap();
+        assert_eq!(out, "$problem_titleX $branch_nameX");
     }
 
     #[test]
@@ -414,20 +411,21 @@ mod tests {
         let c = LaunchContext {
             project: "proj".into(),
             folder: dir.display().to_string(),
-            prompt: "hello".into(),
-            agent: "echo".into(),
             title: "t".into(),
+            prompt: "hello".into(),
+            problem_title: "Problem".into(),
+            branch_name: "problem".into(),
             image: "/tmp/i.png".into(),
         };
         let script = format!(
-            "printf '%s|%s|%s|%s|%s|%s|%s' \"$PWD\" \"$SEND_TO_CLAUDE_PROJECT\" \"$SEND_TO_CLAUDE_FOLDER\" \"$SEND_TO_CLAUDE_PROMPT\" \"$SEND_TO_CLAUDE_AGENT\" \"$SEND_TO_CLAUDE_TITLE\" \"$SEND_TO_CLAUDE_IMAGE\" > {}",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"$PWD\" \"$SEND_TO_CLAUDE_PROJECT\" \"$SEND_TO_CLAUDE_FOLDER\" \"$SEND_TO_CLAUDE_PROMPT\" \"$SEND_TO_CLAUDE_PROBLEM_TITLE\" \"$SEND_TO_CLAUDE_BRANCH_NAME\" \"$SEND_TO_CLAUDE_TITLE\" \"$SEND_TO_CLAUDE_IMAGE\" > {}",
             shell_quote(&out.display().to_string())
         );
         let mut child = launch(&c, &script).unwrap();
         let _ = child.wait();
         let got = std::fs::read_to_string(&out).unwrap();
         let expected = format!(
-            "{}|proj|{}|hello|echo|t|/tmp/i.png",
+            "{}|proj|{}|hello|Problem|problem|t|/tmp/i.png",
             dir.display(),
             dir.display()
         );
@@ -453,94 +451,72 @@ mod tests {
     #[test]
     fn agent_tokenizer_handles_quotes_backslashes_and_cyrillic() {
         assert_eq!(
-            split_agent_argv("limited 4G 2CPU -- pi").unwrap(),
+            tokenize_agent("limited 4G 2CPU -- pi").unwrap(),
             vec!["limited", "4G", "2CPU", "--", "pi"]
         );
         assert_eq!(
-            split_agent_argv("claude --dangerously-skip-permissions").unwrap(),
+            tokenize_agent("claude --dangerously-skip-permissions").unwrap(),
             vec!["claude", "--dangerously-skip-permissions"]
         );
         assert_eq!(
-            split_agent_argv(r#"sh -c "echo it's""#).unwrap(),
+            tokenize_agent(r#"sh -c "echo it's""#).unwrap(),
             vec!["sh", "-c", "echo it's"]
         );
         assert_eq!(
-            split_agent_argv(r#"echo 'hello world' "a b" c\ d"#).unwrap(),
+            tokenize_agent(r#"echo 'hello world' "a b" c\ d"#).unwrap(),
             vec!["echo", "hello world", "a b", "c d"]
         );
         assert_eq!(
-            split_agent_argv(r#"one\ two\\three "a\"b""#).unwrap(),
+            tokenize_agent(r#"one\ two\\three "a\"b""#).unwrap(),
             vec!["one two\\three", "a\"b"]
         );
         assert_eq!(
-            split_agent_argv("агент --модель \"привет мир\"").unwrap(),
+            tokenize_agent("агент --модель \"привет мир\"").unwrap(),
             vec!["агент", "--модель", "привет мир"]
         );
-        assert_eq!(split_agent_argv(r#"cmd """#).unwrap(), vec!["cmd", ""]);
+        assert_eq!(tokenize_agent(r#"cmd """#).unwrap(), vec!["cmd", ""]);
     }
 
     #[test]
     fn agent_tokenizer_reports_errors() {
-        assert!(split_agent_argv("").unwrap_err().contains("empty argv"));
-        assert!(split_agent_argv("   ").unwrap_err().contains("empty argv"));
-        assert!(split_agent_argv("claude 'oops")
+        assert!(tokenize_agent("").unwrap_err().contains("empty argv"));
+        assert!(tokenize_agent("   ").unwrap_err().contains("empty argv"));
+        assert!(tokenize_agent("claude 'oops")
             .unwrap_err()
             .contains("unbalanced single quote"));
-        assert!(split_agent_argv("claude \"oops")
+        assert!(tokenize_agent("claude \"oops")
             .unwrap_err()
             .contains("unbalanced double quote"));
-        assert!(split_agent_argv("claude \\")
+        assert!(tokenize_agent("claude \\")
             .unwrap_err()
             .contains("unterminated backslash"));
     }
 
     #[test]
-    fn expand_json_placeholders_and_agent_array() {
+    fn expand_json_placeholders() {
         let c = ctx();
         let out = expand_template(
-            "$folder_json|${project_json}|$prompt_json|${title_json}|$image_json|$agent_json",
+            "$folder_json|${project_json}|$prompt_json|${title_json}|$image_json|$problem_title_json|$branch_name_json",
             &c,
         )
         .unwrap();
-        assert!(out.starts_with(&format!(
-            "{}|{}|{}|{}|{}|[",
-            json_placeholder(&c.folder),
-            json_placeholder(&c.project),
-            json_placeholder(&c.prompt),
-            json_placeholder(&c.title),
-            json_placeholder(&c.image),
-        )));
-        assert!(out.ends_with("\"claude\",\"--dangerously-skip-permissions\"]"));
+        assert_eq!(
+            out,
+            format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                json_placeholder(&c.folder),
+                json_placeholder(&c.project),
+                json_placeholder(&c.prompt),
+                json_placeholder(&c.title),
+                json_placeholder(&c.image),
+                json_placeholder(&c.problem_title),
+                json_placeholder(&c.branch_name),
+            )
+        );
         // JSON placeholders must not be shadowed by shorter names, and
         // unknown longer names stay untouched.
         let out = expand_template("$title_jsonX $prompt_jsonX", &c).unwrap();
         assert_eq!(out, "$title_jsonX $prompt_jsonX");
-    }
-
-    #[test]
-    fn expand_agent_json_escapes_apostrophe_for_single_quoted_json() {
-        let c = LaunchContext {
-            agent: r#"sh -c "echo it's""#.into(),
-            ..ctx()
-        };
-        let expanded = expand_template(r#"printf '%s' '{"argv":${agent_json}}'"#, &c).unwrap();
-        assert!(expanded.contains("it'\\''s"));
-        let output = Command::new("sh").arg("-c").arg(expanded).output().unwrap();
-        assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            r#"{"argv":["sh","-c","echo it's"]}"#
-        );
-    }
-
-    #[test]
-    fn expand_agent_json_propagates_tokenizer_errors() {
-        let c = LaunchContext {
-            agent: "claude 'unbalanced".into(),
-            ..ctx()
-        };
-        let err = expand_template("echo $agent_json", &c).unwrap_err();
-        assert!(err.contains("unbalanced single quote"));
     }
 
     #[test]
@@ -567,12 +543,13 @@ mod tests {
         let c = LaunchContext {
             project: "my 'proj'".into(),
             folder: "/home/me/src/my repo".into(),
+            title: "ignored 'title'".into(),
             prompt: render_prompt(nasty, image),
-            agent: "limited 4G 2CPU -- pi".into(),
-            title: "ignored".into(),
+            problem_title: "Bug's \"Title\"".into(),
+            branch_name: "bug-s-title".into(),
             image: image.into(),
         };
-        let template = r#"herdr-app do 'worktree.new {"repo":"$folder_json","name":"$project_json","argv":$agent_json,"task":"$prompt_json"}'"#;
+        let template = r#"herdr-app do 'worktree.new {"repo":"$folder_json","name":"$problem_title_json","branch":"$branch_name_json","task":"$prompt_json"}'"#;
         let expanded = expand_template(template, &c).unwrap();
 
         let path_env = format!(
@@ -599,7 +576,7 @@ mod tests {
         );
 
         let got = std::fs::read_to_string(&out_path).unwrap();
-        let expected = r#"worktree.new {"repo":"/home/me/src/my repo","name":"my 'proj'","argv":["limited","4G","2CPU","--","pi"],"task":"It's \"bad\" \\ $HOME `touch pwned-marker`\nПривет\n\nScreenshot: /tmp/shot '1'.png"}"#;
+        let expected = r#"worktree.new {"repo":"/home/me/src/my repo","name":"Bug's \"Title\"","branch":"bug-s-title","task":"It's \"bad\" \\ $HOME `touch pwned-marker`\nПривет\n\nScreenshot: /tmp/shot '1'.png"}"#;
         assert_eq!(got, expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -610,7 +587,6 @@ mod tests {
             project: "p".into(),
             folder: "/tmp/f".into(),
             prompt: "a'; touch /tmp/pwned; echo '".into(),
-            agent: "echo".into(),
             ..Default::default()
         };
         let out = expand_template("printf %s $prompt", &c).unwrap();

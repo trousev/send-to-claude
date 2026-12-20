@@ -124,6 +124,33 @@ pub fn load_png(path: &Path) -> Result<RgbaImage, String> {
     decode_png(&bytes)
 }
 
+/// Encode an RGBA image as PNG bytes in memory.
+pub fn encode_png_bytes(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    let expected = img.width as usize * img.height as usize * 4;
+    if img.pixels.len() != expected {
+        return Err(format!(
+            "image buffer size mismatch: expected {expected}, got {}",
+            img.pixels.len()
+        ));
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, img.width, img.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("failed to write PNG header: {e}"))?;
+        writer
+            .write_image_data(&img.pixels)
+            .map_err(|e| format!("failed to write PNG data: {e}"))?;
+        writer
+            .finish()
+            .map_err(|e| format!("failed to finish PNG: {e}"))?;
+    }
+    Ok(out)
+}
+
 /// Save an RGBA image as PNG (creating parent directories).
 pub fn save_png(path: &Path, img: &RgbaImage) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -132,28 +159,12 @@ pub fn save_png(path: &Path, img: &RgbaImage) -> Result<(), String> {
                 .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
         }
     }
-    let expected = img.width as usize * img.height as usize * 4;
-    if img.pixels.len() != expected {
-        return Err(format!(
-            "image buffer size mismatch: expected {expected}, got {}",
-            img.pixels.len()
-        ));
-    }
+    let bytes = encode_png_bytes(img)?;
     let file = File::create(path)
         .map_err(|e| format!("failed to create image {}: {e}", path.display()))?;
-    let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, img.width, img.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| format!("failed to write PNG header: {e}"))?;
-    writer
-        .write_image_data(&img.pixels)
-        .map_err(|e| format!("failed to write PNG data: {e}"))?;
-    writer
-        .finish()
-        .map_err(|e| format!("failed to finish PNG {}: {e}", path.display()))
+    let mut w = BufWriter::new(file);
+    std::io::Write::write_all(&mut w, &bytes)
+        .map_err(|e| format!("failed to write image {}: {e}", path.display()))
 }
 
 /// Crop the rectangle `(x, y, w, h)` clamped to the image bounds.
@@ -290,6 +301,24 @@ mod tests {
             w.finish().unwrap();
         }
         out
+    }
+
+    #[test]
+    fn encode_png_bytes_roundtrip() {
+        let img = RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 0, 255, 0, 128, 255, 64],
+        };
+        let bytes = encode_png_bytes(&img).unwrap();
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(decode_png(&bytes).unwrap(), img);
+        let bad = RgbaImage {
+            width: 2,
+            height: 2,
+            pixels: vec![0; 4],
+        };
+        assert!(encode_png_bytes(&bad).is_err());
     }
 
     #[test]
