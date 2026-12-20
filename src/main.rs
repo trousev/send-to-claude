@@ -13,7 +13,6 @@ use send_to_claude::image::save_png;
 use send_to_claude::paths;
 use send_to_claude::screenshot::capture_screen;
 use send_to_claude::template::{expand_template, render_prompt, LaunchContext};
-use send_to_claude::worktree::{default_branch, validate_branch, worktree_path};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,7 +27,6 @@ struct Args {
     version: bool,
     project: Option<String>,
     prompt: Option<String>,
-    branch: Option<String>,
     title: Option<String>,
     select: Option<String>,
 }
@@ -59,7 +57,6 @@ fn parse_args() -> Result<Args, String> {
             }
             "--project" => args.project = Some(take_value("--project")?),
             "--prompt" => args.prompt = Some(take_value("--prompt")?),
-            "--branch" => args.branch = Some(take_value("--branch")?),
             "--title" => args.title = Some(take_value("--title")?),
             "--select" => args.select = Some(take_value("--select")?),
             other => return Err(format!("unknown argument: {other}")),
@@ -92,7 +89,6 @@ fn print_help() {
          \t--dry-run                  CLI mode: print selected data and expanded command, do not launch\n\
          \t--project <name>           Project for --dry-run\n\
          \t--prompt <text>            Prompt for --dry-run\n\
-         \t--branch <branch>          Branch for --dry-run (default: send-YYYYMMDD-HHMMSS)\n\
          \t--title <title>            Window title for --dry-run\n\
          \n\
          HOTKEY:\n\
@@ -119,15 +115,6 @@ fn dry_run(args: &Args, cfg_path: &Path) -> Result<(), String> {
         .get_project(project)
         .ok_or_else(|| format!("project '{project}' not found in {}", cfg_path.display()))?
         .to_string();
-    let branch = args.branch.clone().unwrap_or_else(default_branch);
-    let effective_worktree = if cfg.worktree {
-        validate_branch(&branch)?;
-        worktree_path(Path::new(&folder), &cfg.worktree_pattern, &branch, project)
-            .display()
-            .to_string()
-    } else {
-        folder.clone()
-    };
     let image = args
         .screenshot
         .as_ref()
@@ -143,15 +130,11 @@ fn dry_run(args: &Args, cfg_path: &Path) -> Result<(), String> {
         folder,
         prompt,
         agent: cfg.agent.clone(),
-        worktree: effective_worktree,
-        branch,
         title,
         image,
     };
     println!("project: {}", ctx.project);
     println!("folder: {}", ctx.folder);
-    println!("worktree: {}", ctx.worktree);
-    println!("branch: {}", ctx.branch);
     println!("title: {}", ctx.title);
     println!("image: {}", ctx.image);
     println!("prompt: {}", ctx.prompt.replace('\n', "\\n"));

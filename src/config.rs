@@ -5,9 +5,7 @@
 //! ```text
 //! # comment
 //! agent = claude --dangerously-skip-permissions
-//! template = gnome-terminal --title $title --working-directory $worktree -- $agent -p $prompt
-//! worktree = true
-//! worktree_pattern = {repo}.worktrees/{branch}
+//! template = gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt
 //!
 //! [projects]
 //! myproject = /home/trousev/src/myproject
@@ -28,15 +26,12 @@ use std::path::Path;
 
 pub const DEFAULT_AGENT: &str = "claude";
 pub const DEFAULT_TEMPLATE: &str =
-    "gnome-terminal --title $title --working-directory $worktree -- $agent -p $prompt";
-pub const DEFAULT_WORKTREE_PATTERN: &str = "{repo}.worktrees/{branch}";
+    "gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub agent: String,
     pub template: String,
-    pub worktree: bool,
-    pub worktree_pattern: String,
     /// Projects in file order: (project name, folder path).
     pub projects: Vec<(String, String)>,
 }
@@ -46,8 +41,6 @@ impl Default for Config {
         Self {
             agent: DEFAULT_AGENT.to_string(),
             template: DEFAULT_TEMPLATE.to_string(),
-            worktree: true,
-            worktree_pattern: DEFAULT_WORKTREE_PATTERN.to_string(),
             projects: Vec::new(),
         }
     }
@@ -94,13 +87,8 @@ impl Config {
                 Some(_) => { /* unknown section: ignore */ }
                 None => match key.as_str() {
                     "agent" => cfg.agent = value,
-                    "template" => cfg.template = value,
-                    "worktree" => {
-                        if let Some(b) = parse_bool(&value) {
-                            cfg.worktree = b;
-                        }
-                    }
-                    "worktree_pattern" => cfg.worktree_pattern = value,
+                    "template" => cfg.template = migrate_template(&value),
+                    // Legacy `worktree` / `worktree_pattern` keys are ignored.
                     _ => { /* unknown key: ignore */ }
                 },
             }
@@ -116,11 +104,6 @@ impl Config {
         s.push_str("# leading/trailing whitespace, quotes, backslashes or newlines.\n");
         s.push_str(&format!("agent = {}\n", encode_value(&self.agent)));
         s.push_str(&format!("template = {}\n", encode_value(&self.template)));
-        s.push_str(&format!("worktree = {}\n", self.worktree));
-        s.push_str(&format!(
-            "worktree_pattern = {}\n",
-            encode_value(&self.worktree_pattern)
-        ));
         s.push_str("\n[projects]\n");
         for (name, folder) in &self.projects {
             s.push_str(&format!(
@@ -298,12 +281,12 @@ fn normalize_folder(folder: &str) -> String {
     }
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" | "on" => Some(true),
-        "false" | "no" | "0" | "off" => Some(false),
-        _ => None,
-    }
+/// Migrate legacy templates that reference the removed `$worktree`
+/// placeholder (or `${worktree}`) to `$folder`.
+fn migrate_template(template: &str) -> String {
+    template
+        .replace("${worktree}", "$folder")
+        .replace("$worktree", "$folder")
 }
 
 fn decode_value(raw: &str) -> String {
@@ -400,9 +383,12 @@ mod tests {
     fn defaults() {
         let c = Config::default();
         assert_eq!(c.agent, "claude");
-        assert!(c.worktree);
-        assert_eq!(c.worktree_pattern, "{repo}.worktrees/{branch}");
+        assert_eq!(
+            c.template,
+            "gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt"
+        );
         assert!(c.template.contains("$title"));
+        assert!(!c.template.contains("worktree"));
         let missing = temp_path("missing").join("nope.toml");
         assert_eq!(Config::load(&missing), Config::default());
     }
@@ -413,8 +399,6 @@ mod tests {
 # leading comment
 agent = claude --dangerously-skip-permissions
 template = gnome-terminal --title $title -- $agent -p $prompt
-worktree = false
-worktree_pattern = "{repo}.worktrees/{branch}"
 
 [projects]
 zeta = /tmp/zeta
@@ -424,7 +408,6 @@ weird = "a \"quoted\" value"
 "#;
         let c = Config::parse(text);
         assert_eq!(c.agent, "claude --dangerously-skip-permissions");
-        assert!(!c.worktree);
         assert_eq!(c.projects.len(), 3);
         assert_eq!(c.projects[0], ("zeta".into(), "/tmp/zeta2".into()));
         assert_eq!(c.projects[1], ("alpha".into(), "/tmp/alpha dir".into()));
@@ -439,9 +422,7 @@ weird = "a \"quoted\" value"
         let path = dir.join("nested").join("config.toml");
         let mut c = Config {
             agent: "claude --model 'opus'".to_string(),
-            template: "wezterm start --cwd $worktree -- $agent -p $prompt".into(),
-            worktree: false,
-            worktree_pattern: "~/wt/{project}/{branch}".into(),
+            template: "wezterm start --cwd $folder -- $agent -p $prompt".into(),
             ..Default::default()
         };
         c.set_project("proj one", "/home/user/my project");
@@ -489,6 +470,35 @@ weird = "a \"quoted\" value"
             .collect();
         assert_eq!(entries, vec!["config.toml".to_string()]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_worktree_config_is_migrated_and_ignored() {
+        let text = r#"
+agent = claude
+template = gnome-terminal --title $title --working-directory ${worktree} -- $agent -p $prompt
+worktree = true
+worktree_pattern = "{repo}.worktrees/{branch}"
+
+[projects]
+proj = /tmp/proj
+"#;
+        let c = Config::parse(text);
+        assert_eq!(
+            c.template,
+            "gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt"
+        );
+        assert_eq!(c.get_project("proj"), Some("/tmp/proj"));
+        let saved = c.to_text();
+        assert!(!saved.contains("worktree"));
+        assert!(!saved.contains("worktree_pattern"));
+        assert!(!saved.contains("branch"));
+        let roundtrip = Config::parse(&saved);
+        assert_eq!(roundtrip, c);
+        assert_eq!(
+            migrate_template("cwd=$worktree ${worktree} $worktreeX"),
+            "cwd=$folder $folder $folderX"
+        );
     }
 
     #[test]

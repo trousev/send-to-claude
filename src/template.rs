@@ -13,15 +13,12 @@ const DEFAULT_EMPTY_PROMPT: &str = "Look at the screenshot and fix the issue sho
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchContext {
     pub project: String,
-    /// Original repository folder.
+    /// Project folder (also used as the launch working directory).
     pub folder: String,
     /// User prompt (without the screenshot suffix).
     pub prompt: String,
     /// Agent command line, inserted raw into the template.
     pub agent: String,
-    /// Effective working directory (created worktree or folder).
-    pub worktree: String,
-    pub branch: String,
     pub title: String,
     /// Screenshot file path (may be empty).
     pub image: String,
@@ -58,13 +55,11 @@ pub fn shell_quote(value: &str) -> String {
     out
 }
 
-const PLACEHOLDERS: [(&str, bool); 8] = [
+const PLACEHOLDERS: [(&str, bool); 6] = [
     // (name, insert raw instead of shell-quoted)
-    ("worktree", false),
     ("project", false),
     ("folder", false),
     ("prompt", false),
-    ("branch", false),
     ("agent", true),
     ("title", false),
     ("image", false),
@@ -76,8 +71,6 @@ fn placeholder_value(name: &str, ctx: &LaunchContext) -> Option<String> {
         "folder" => shell_quote(&ctx.folder),
         "prompt" => shell_quote(&ctx.prompt),
         "agent" => ctx.agent.clone(),
-        "worktree" => shell_quote(&ctx.worktree),
-        "branch" => shell_quote(&ctx.branch),
         "title" => shell_quote(&ctx.title),
         "image" => shell_quote(&ctx.image),
         _ => return None,
@@ -150,15 +143,11 @@ pub fn expand_template(template: &str, ctx: &LaunchContext) -> Result<String, St
 /// Expand the template and spawn it detached via `sh -c`.
 ///
 /// Output streams are connected to `/dev/null`; the working directory is
-/// `ctx.worktree` (or `ctx.folder` if the worktree is empty). Also exports
-/// `SEND_TO_CLAUDE_*` environment variables for the launched command.
+/// `ctx.folder`. Also exports `SEND_TO_CLAUDE_*` environment variables for the
+/// launched command.
 pub fn launch(ctx: &LaunchContext, template: &str) -> Result<Child, String> {
     let expanded = expand_template(template, ctx)?;
-    let cwd = if !ctx.worktree.trim().is_empty() {
-        ctx.worktree.as_str()
-    } else {
-        ctx.folder.as_str()
-    };
+    let cwd = ctx.folder.as_str();
 
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(&expanded);
@@ -172,8 +161,6 @@ pub fn launch(ctx: &LaunchContext, template: &str) -> Result<Child, String> {
         .env("SEND_TO_CLAUDE_FOLDER", &ctx.folder)
         .env("SEND_TO_CLAUDE_PROMPT", &ctx.prompt)
         .env("SEND_TO_CLAUDE_AGENT", &ctx.agent)
-        .env("SEND_TO_CLAUDE_WORKTREE", &ctx.worktree)
-        .env("SEND_TO_CLAUDE_BRANCH", &ctx.branch)
         .env("SEND_TO_CLAUDE_TITLE", &ctx.title)
         .env("SEND_TO_CLAUDE_IMAGE", &ctx.image);
 
@@ -191,8 +178,6 @@ mod tests {
             folder: "/home/me/src/my project".into(),
             prompt: "fix it's $HOME `x`\nsecond line".into(),
             agent: "claude --dangerously-skip-permissions".into(),
-            worktree: "/home/me/src/my project.worktrees/fix-1".into(),
-            branch: "fix/1".into(),
             title: "my project — fix".into(),
             image: "/tmp/shot.png".into(),
         }
@@ -225,15 +210,14 @@ mod tests {
     #[test]
     fn expand_all_placeholders_and_forms() {
         let c = ctx();
-        let tpl = "title=$title folder=$folder wt=${worktree} proj=${project} branch=$branch agent=$agent image=$image prompt=$prompt";
+        let tpl =
+            "title=$title folder=$folder proj=${project} agent=$agent image=$image prompt=$prompt";
         let out = expand_template(tpl, &c).unwrap();
         let expected = format!(
-            "title='{}' folder='{}' wt='{}' proj='{}' branch='{}' agent={} image='{}' prompt='{}'",
+            "title='{}' folder='{}' proj='{}' agent={} image='{}' prompt='{}'",
             c.title,
             c.folder,
-            c.worktree,
             c.project,
-            c.branch,
             c.agent,
             c.image,
             c.prompt.replace('\'', "'\\''"),
@@ -246,10 +230,17 @@ mod tests {
     #[test]
     fn unknown_vars_are_left_untouched_and_boundaries_respected() {
         let c = ctx();
-        let out = expand_template("echo $HOME $promptX ${nope} $1 $$ $title", &c).unwrap();
+        let out = expand_template(
+            "echo $HOME $promptX ${nope} $1 $$ $worktree $branch $title",
+            &c,
+        )
+        .unwrap();
         assert_eq!(
             out,
-            format!("echo $HOME $promptX ${{nope}} $1 $$ '{}'", c.title)
+            format!(
+                "echo $HOME $promptX ${{nope}} $1 $$ $worktree $branch '{}'",
+                c.title
+            )
         );
     }
 
@@ -258,6 +249,35 @@ mod tests {
         let mut c = ctx();
         c.agent = "  ".into();
         assert!(expand_template("$agent -p $prompt", &c).is_err());
+    }
+
+    #[test]
+    fn launch_sets_cwd_and_env() {
+        let dir = std::env::temp_dir().join(format!("stc-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out.txt");
+        let c = LaunchContext {
+            project: "proj".into(),
+            folder: dir.display().to_string(),
+            prompt: "hello".into(),
+            agent: "echo".into(),
+            title: "t".into(),
+            image: "/tmp/i.png".into(),
+        };
+        let script = format!(
+            "printf '%s|%s|%s|%s|%s|%s|%s' \"$PWD\" \"$SEND_TO_CLAUDE_PROJECT\" \"$SEND_TO_CLAUDE_FOLDER\" \"$SEND_TO_CLAUDE_PROMPT\" \"$SEND_TO_CLAUDE_AGENT\" \"$SEND_TO_CLAUDE_TITLE\" \"$SEND_TO_CLAUDE_IMAGE\" > {}",
+            shell_quote(&out.display().to_string())
+        );
+        let mut child = launch(&c, &script).unwrap();
+        let _ = child.wait();
+        let got = std::fs::read_to_string(&out).unwrap();
+        let expected = format!(
+            "{}|proj|{}|hello|echo|t|/tmp/i.png",
+            dir.display(),
+            dir.display()
+        );
+        assert_eq!(got, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

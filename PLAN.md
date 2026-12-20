@@ -1,8 +1,9 @@
 # send-to-claude — implementation plan
 
 A tiny, fast, pure-Rust Linux app: take a screenshot, drag a selection,
-describe the task, pick a project/worktree, and launch a coding agent in a
-terminal.
+describe the task, pick a project/folder, and launch a coding agent in a
+terminal. Worktree creation is intentionally out of scope and belongs to an
+external orchestrator or the user launch template.
 
 - Target environment: Ubuntu GNOME on Wayland with XWayland (`DISPLAY=:0`,
   3840x2160). Override-redirect X11 fullscreen windows are verified to show
@@ -21,7 +22,6 @@ terminal.
    - Image ops: decode/encode PNG, crop with clamping, bilinear/nearest scale,
      timestamped shot saving.
    - Prompt rendering, shell-safe template expansion, detached launcher.
-   - Git worktree helpers (validation, path pattern, creation, default branch).
    - Minimal CLI for testing: `--capture`, `--screenshot`, `--print-config`,
      `--dry-run`, `--help`, `--version`.
 2. **Phase 2: X11 overlay — DONE**
@@ -35,7 +35,7 @@ terminal.
    - Logical 1600x900 layout scaled by `clamp(root_h/1440, 1..2)` and capped
      to fit the screen; dark card UI with bilinear preview, dimensions,
      project field + dropdown, folder field + built-in directory picker,
-     worktree checkbox/branch/path preview, prompt textarea with wrapping +
+     prompt textarea with wrapping +
      scroll + click caret, agent, template + placeholder hint, status line,
      Отмена/Начать buttons.
    - Custom RGBA framebuffer blitted via `x11rb` in strips; `ab_glyph` text
@@ -44,12 +44,13 @@ terminal.
      wheel scroll, X11 CLIPBOARD paste (Ctrl+V), blinking-free bright caret.
 4. **Phase 4: launch + polish — DONE**
    - Validation errors stay in form (red); save shot via `save_shot`;
-     worktree creation with "Создаю worktree…" progress; project auto-derived
-     from folder basename; config upsert + save best-effort; detached launch;
-     app exits immediately.
+     project auto-derived from folder basename; config upsert + save
+     best-effort; detached launch with cwd `$folder`; app exits immediately.
    - Release build (~1.7 MB), unit tests for UI logic, manual real-display
      end-to-end checks (drag selection, Russian typing, folder picker,
-     project dropdown, error state, clipboard paste, worktree creation).
+     project dropdown, error state, clipboard paste).
+   - Built-in git worktree feature removed: creation is out of scope and is
+     handled by an external orchestrator or the launch template.
 5. **Phase 5: independent review fixes — DONE**
    - `--select` consistently documented/tested as source-image pixels.
    - Config: symmetric quoted/escaped project keys (`=`, `#`, spaces, Cyrillic),
@@ -57,15 +58,20 @@ terminal.
    - Directory picker: symlinked dirs, padding-safe hit testing (shared
      hover/click helper), full-window modal scrim, larger centered panel,
      hidden background hover states.
-   - Paste into Project clears auto-project; paste into disabled Branch skipped;
-     clipboard pending events processed in order (VecDeque).
+   - Paste into Project clears auto-project; clipboard pending events processed
+     in order (VecDeque).
    - Status area fits 3 lines with descenders, clipped + ellipsis.
    - X11 blit: visual/depth/byte-order/mask validation, zero-width guard,
      max-request width guard, source bounds checks, pure strip-math tests.
-   - Worktree: path placeholder sanitized against `/`/`..`, blank pattern
-     defaults; screenshot saved only after worktree success; dry-run validates
-     branch only when worktree enabled; portal timeout no longer joins a
-     possibly-blocked reader; MIT LICENSE added.
+   - Portal timeout no longer joins a possibly-blocked reader; MIT LICENSE
+     added.
+6. **Phase 6: remove built-in worktree — DONE**
+   - Removed `worktree` module, `--branch`, worktree/branch placeholders
+     (`$worktree`, `$branch`), env vars and form UI.
+   - Config ignores old `worktree`/`worktree_pattern` keys and migrates
+     `$worktree`/`${worktree}` in old templates to `$folder` on load.
+   - Default template and docs use `$folder`; README documents external
+     worktree orchestration via launch template/scripts.
 
 
 ## UX flow
@@ -79,17 +85,17 @@ terminal.
    - preview of cropped selection;
    - project name and folder (choose existing config project, or type folder
      and derive project name from its basename);
-   - branch (default `send-YYYYMMDD-HHMMSS`) and worktree toggle/pattern;
    - prompt textarea;
-   - agent command (default from config).
+   - agent command (default from config);
+   - launch template (default from config).
 6. "Start":
-   - validate project name/folder/branch (when worktree enabled);
+   - validate project name, folder (exists and is a directory), agent and
+     template;
    - resolve/create project entry;
-   - if worktree enabled: `worktree_path` + `create_worktree` (errors shown
-     clearly);
-   - effective `worktree` = created path or original folder;
-   - only after worktree success: save shot via `save_shot`;
-   - `render_prompt(user_prompt, shot_path)`, `expand_template`, `launch`.
+   - save shot via `save_shot`;
+   - `render_prompt(user_prompt, shot_path)`, `expand_template`, `launch`
+     (cwd = `$folder`); worktree creation, if desired, happens inside the
+     template or an external orchestrator.
 7. Exit the app; the terminal with the agent is now running.
 
 Global hotkey (GNOME): Settings -> Keyboard -> Custom Shortcuts -> add command
@@ -111,8 +117,6 @@ may appear the first time).
   `crop_rect`, `scale_bilinear`, `scale_nearest`, `save_shot`.
 - `template.rs` — `LaunchContext`, `render_prompt`, `shell_quote`,
   `expand_template`, `launch`.
-- `worktree.rs` — `sanitize_branch`, `validate_branch`, `is_git_repo`,
-  `worktree_path`, `default_branch`, `create_worktree`.
 - `main.rs` — thin CLI: argument parsing + dispatch to CLI helpers or `ui::run`.
 - `ui/mod.rs` — GUI entry (`UiOptions`, capture/load, `--select`, run overlay →
   form).
@@ -126,7 +130,7 @@ may appear the first time).
 - `ui/selection.rs` — fullscreen overlay state machine, dim/bright redraws,
   coordinate mapping, hint.
 - `ui/form.rs` — form layout, rendering, hit-testing, popups (project dropdown,
-  directory picker), editing/shortcuts, start/validation/worktree/launch logic.
+  directory picker), editing/shortcuts, start/validation/launch logic.
 
 ## Placeholders
 
@@ -142,8 +146,6 @@ after the name (not alphanumeric/`_`); use `${name}` when concatenating.
 | `$folder` | repository folder | shell-quoted |
 | `$prompt` | rendered prompt (may contain newlines) | shell-quoted |
 | `$agent` | agent command | **raw** (trusted, non-empty required) |
-| `$worktree` | effective worktree path (or folder if worktree disabled) | shell-quoted |
-| `$branch` | branch name | shell-quoted |
 | `$title` | window title | shell-quoted |
 | `$image` | screenshot file path | shell-quoted |
 
@@ -152,9 +154,9 @@ path present appends `\n\nScreenshot: <path>`; if empty uses
 `Look at the screenshot and fix the issue shown.` plus the same suffix when
 an image path is present.
 
-Launch sets environment variables `SEND_TO_CLAUDE_{PROJECT,FOLDER,PROMPT,AGENT,WORKTREE,BRANCH,TITLE,IMAGE}`,
-runs `sh -c <expanded>` with cwd `worktree` (or `folder` if empty), stdin/
-stdout/stderr redirected to `/dev/null`, and returns the spawned child.
+Launch sets environment variables `SEND_TO_CLAUDE_{PROJECT,FOLDER,PROMPT,AGENT,TITLE,IMAGE}`,
+runs `sh -c <expanded>` with cwd `folder`, stdin/stdout/stderr redirected to
+`/dev/null`, and returns the spawned child.
 
 ## Config format
 
@@ -165,9 +167,7 @@ no serde/toml dependencies.
 ```text
 # comments at line start
 agent = claude
-template = gnome-terminal --title $title --working-directory $worktree -- $agent -p $prompt
-worktree = true
-worktree_pattern = {repo}.worktrees/{branch}
+template = gnome-terminal --title $title --working-directory $folder -- $agent -p $prompt
 
 [projects]
 myproject = /home/trousev/src/myproject
@@ -176,28 +176,23 @@ myproject = /home/trousev/src/myproject
 - Split key/value on first `=`; trim both. Optional surrounding double quotes
   with `\"`, `\\`, `\n`, `\r`, `\t` escapes. `#` only starts a comment at line
   start. Blank lines ignored. Invalid lines ignored.
-- `worktree` accepts true/false (also yes/no/1/0/on/off).
 - `[projects]`: project name -> folder; duplicate names update in place,
   preserving order. Unknown sections/keys are ignored on load and not
-  preserved on save (known settings are rewritten with a header).
+  preserved on save (known settings are rewritten with a header). Legacy
+  `worktree` / `worktree_pattern` keys are ignored; legacy `$worktree` /
+  `${worktree}` references in `template` are migrated to `$folder` on load.
 - Project names may be quoted/escaped symmetrically (`=`, leading `#`, spaces,
   Cyrillic); validation rejects empty/untrimmed/control names in UI and save.
 - `Config::save` creates parent directories and writes atomically (temp file +
   rename); loading never writes.
 
-## Worktrees
+## Worktrees (external)
 
-- `worktree_path(repo, pattern, branch, project)`: `{repo}` = repo basename,
-  `{branch}` = branch with `/` and other unsafe chars replaced by `-`,
-  `{project}` = project name sanitized against `/`, `\`, control chars and `..`.
-  Leading `~` expands to `$HOME`; relative patterns resolve against repo's
-  parent; absolute paths kept; blank pattern falls back to the default.
-- `create_worktree(repo, path, branch)`: validates branch (non-empty, no
-  whitespace, no `..`, no leading `-`, no invalid ref chars), checks git repo,
-  path not existing, branch not existing, creates parent dirs, runs
-  `git -C repo worktree add -b branch path`, returns absolute path or clear
-  error. Default branch: `send-YYYYMMDD-HHMMSS` (UTC).
-- If worktree is disabled, effective working directory is the original folder.
+Built-in worktree creation is out of scope and intentionally removed. Users who
+want a worktree create it in their launch template or through an external
+orchestrator; `send-to-claude` launches with cwd `$folder` and exposes
+`$project`, `$folder`, `$prompt`, `$agent`, `$title`, `$image` (and matching
+`SEND_TO_CLAUDE_*` env vars).
 
 ## Screenshot details
 
@@ -218,12 +213,11 @@ myproject = /home/trousev/src/myproject
   helpers; tiny in-memory PNG encode/decode for RGBA/RGB/gray/gray-alpha;
   crop clamping; scaling; prompt rendering; shell quoting/expansion including
   spaces, quotes, `$`, newlines, unknown vars and shell-safety; URI decoding;
-  branch validation/sanitization/path patterns; real temp git repo worktree
-  creation and error cases.
+  config legacy worktree migration; launch cwd/env; UI focus/layout/hit tests.
 - Manual/CLI: `cargo run -- --capture /tmp/shot.png` verifies live portal
   capture (expect 3840x2160 PNG on this machine, no leftover file in
   `~/Изображения`); `--screenshot` verifies PNG loading;
   `--dry-run --project ... --prompt ... --screenshot ...` prints the expanded
-  command without creating worktrees or launching.
+  command without creating files or launching.
 - Later GUI phases: manual checks on XWayland fullscreen overlay and form,
   plus pure-function tests for hit-testing/layout.

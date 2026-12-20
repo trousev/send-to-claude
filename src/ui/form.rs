@@ -1,4 +1,4 @@
-//! Form window: preview, project/folder, worktree, prompt, agent, template.
+//! Form window: preview, project/folder, prompt, agent, template.
 
 use std::collections::VecDeque;
 use std::env;
@@ -14,7 +14,6 @@ use x11rb::protocol::Event;
 use send_to_claude::config::{validate_project_name, Config};
 use send_to_claude::image::{save_shot, scale_bilinear, RgbaImage};
 use send_to_claude::template::{expand_template, launch, render_prompt, LaunchContext};
-use send_to_claude::worktree::{create_worktree, default_branch, validate_branch, worktree_path};
 
 use crate::ui::gfx::{rgb, Canvas, Color, Fonts, Rect};
 use crate::ui::keys::{
@@ -47,7 +46,6 @@ const FIELD_HOVER: Color = rgb(0x111624);
 enum Field {
     Project,
     Folder,
-    Branch,
     Prompt,
     Agent,
     Template,
@@ -59,8 +57,6 @@ enum Widget {
     ProjectBtn,
     FolderInput,
     FolderBtn,
-    WorktreeCheck,
-    BranchInput,
     PromptInput,
     AgentInput,
     TemplateInput,
@@ -89,10 +85,6 @@ struct Layout {
     project_btn: Rect,
     folder_input: Rect,
     folder_btn: Rect,
-    worktree_box: Rect,
-    worktree_row: Rect,
-    branch_input: Rect,
-    path_preview: Rect,
     prompt_input: Rect,
     agent_input: Rect,
     template_input: Rect,
@@ -124,14 +116,10 @@ impl Layout {
         let project_btn = r(1494.0, 112.0, 54.0, 42.0);
         let folder_input = r(584.0, 188.0, 898.0, 42.0);
         let folder_btn = r(1494.0, 188.0, 54.0, 42.0);
-        let worktree_box = r(584.0, 244.0, 20.0, 20.0);
-        let worktree_row = r(578.0, 236.0, 460.0, 36.0);
-        let branch_input = r(584.0, 305.0, 964.0, 42.0);
-        let path_preview = r(584.0, 352.0, 964.0, 24.0);
-        let prompt_input = r(584.0, 410.0, 964.0, 170.0);
-        let agent_input = r(584.0, 624.0, 964.0, 42.0);
-        let template_input = r(584.0, 708.0, 964.0, 42.0);
-        let template_hint = r(584.0, 756.0, 964.0, 44.0);
+        let prompt_input = r(584.0, 286.0, 964.0, 260.0);
+        let agent_input = r(584.0, 612.0, 964.0, 42.0);
+        let template_input = r(584.0, 696.0, 964.0, 42.0);
+        let template_hint = r(584.0, 744.0, 964.0, 44.0);
         let cancel_btn = r(1196.0, 832.0, 160.0, 52.0);
         let start_btn = r(1372.0, 832.0, 200.0, 52.0);
         let status_rect = r(28.0, 820.0, 1140.0, 72.0);
@@ -149,10 +137,6 @@ impl Layout {
             project_btn,
             folder_input,
             folder_btn,
-            worktree_box,
-            worktree_row,
-            branch_input,
-            path_preview,
             prompt_input,
             agent_input,
             template_input,
@@ -167,7 +151,7 @@ impl Layout {
         }
     }
 
-    fn hit(&self, x: i32, y: i32, worktree_enabled: bool) -> Option<Widget> {
+    fn hit(&self, x: i32, y: i32) -> Option<Widget> {
         let xf = x as f32;
         let yf = y as f32;
         let checks: &[(Rect, Widget)] = &[
@@ -175,7 +159,6 @@ impl Layout {
             (self.project_btn, Widget::ProjectBtn),
             (self.folder_input, Widget::FolderInput),
             (self.folder_btn, Widget::FolderBtn),
-            (self.worktree_row, Widget::WorktreeCheck),
             (self.prompt_input, Widget::PromptInput),
             (self.agent_input, Widget::AgentInput),
             (self.template_input, Widget::TemplateInput),
@@ -187,9 +170,6 @@ impl Layout {
                 return Some(*w);
             }
         }
-        if worktree_enabled && self.branch_input.contains(xf, yf) {
-            return Some(Widget::BranchInput);
-        }
         None
     }
 
@@ -198,7 +178,6 @@ impl Layout {
             w,
             Widget::ProjectInput
                 | Widget::FolderInput
-                | Widget::BranchInput
                 | Widget::PromptInput
                 | Widget::AgentInput
                 | Widget::TemplateInput
@@ -284,11 +263,9 @@ struct Dropdown {
 struct FormState {
     project: TextEdit,
     folder: TextEdit,
-    branch: TextEdit,
     prompt: TextEdit,
     agent: TextEdit,
     template: TextEdit,
-    worktree: bool,
     auto_project: bool,
     focus: Option<Field>,
     hover: Hover,
@@ -303,7 +280,6 @@ impl FormState {
         match f {
             Field::Project => &mut self.project,
             Field::Folder => &mut self.folder,
-            Field::Branch => &mut self.branch,
             Field::Prompt => &mut self.prompt,
             Field::Agent => &mut self.agent,
             Field::Template => &mut self.template,
@@ -319,20 +295,18 @@ impl FormState {
     }
 }
 
-fn field_order(worktree: bool) -> Vec<Field> {
-    let mut v = vec![Field::Project, Field::Folder];
-    if worktree {
-        v.push(Field::Branch);
-    }
-    v.extend([Field::Prompt, Field::Agent, Field::Template]);
-    v
+fn field_order() -> [Field; 5] {
+    [
+        Field::Project,
+        Field::Folder,
+        Field::Prompt,
+        Field::Agent,
+        Field::Template,
+    ]
 }
 
-fn cycle_focus(cur: Option<Field>, forward: bool, worktree: bool) -> Field {
-    let order = field_order(worktree);
-    if order.is_empty() {
-        return Field::Prompt;
-    }
+fn cycle_focus(cur: Option<Field>, forward: bool) -> Field {
+    let order = field_order();
     match cur {
         None => {
             if forward {
@@ -349,13 +323,10 @@ fn cycle_focus(cur: Option<Field>, forward: bool, worktree: bool) -> Field {
                 } else {
                     order[(idx + n - 1) % n]
                 }
+            } else if forward {
+                Field::Prompt
             } else {
-                // Current focus was disabled (e.g. Branch while worktree off).
-                if forward {
-                    Field::Prompt
-                } else {
-                    Field::Folder
-                }
+                Field::Folder
             }
         }
     }
@@ -664,47 +635,6 @@ fn draw_prompt(canvas: &mut Canvas, view: &View, state: &FormState, focused: boo
     }
 }
 
-fn draw_checkbox(canvas: &mut Canvas, view: &View, state: &FormState) {
-    let s = view.scale;
-    let l = &view.layout;
-    let box_r = l.worktree_box;
-    let hovered = state.hover == Hover::Widget(Widget::WorktreeCheck);
-    let border = if hovered { rgb(0x4a587e) } else { FIELD_BORDER };
-    if state.worktree {
-        canvas.fill_rounded_rect(box_r, (5.0 * s) as i32, ACCENT);
-        draw_centered(
-            canvas,
-            view.fonts,
-            box_r,
-            "✓",
-            14.0 * s,
-            rgb(0xffffff),
-            true,
-        );
-    } else {
-        draw_card(
-            canvas,
-            box_r,
-            (5.0 * s) as i32,
-            border,
-            if hovered { FIELD_HOVER } else { FIELD },
-            1,
-        );
-    }
-    let font_size = 15.0 * s;
-    let baseline = box_r.y as f32 + box_r.h as f32 / 2.0 + font_size * 0.36;
-    view.fonts.draw_text(
-        canvas,
-        "Создать worktree",
-        (box_r.x + box_r.w + (10.0 * s) as i32) as f32,
-        baseline,
-        font_size,
-        TEXT,
-        false,
-        None,
-    );
-}
-
 fn draw_button(
     canvas: &mut Canvas,
     fonts: &Fonts,
@@ -856,15 +786,6 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
     draw_label(
         canvas,
         fonts,
-        "Ветка",
-        l.branch_input.x,
-        l.branch_input.y - (8.0 * s) as i32,
-        14.0 * s,
-        if state.worktree { MUTED } else { DISABLED_TEXT },
-    );
-    draw_label(
-        canvas,
-        fonts,
         "Промпт",
         l.prompt_input.x,
         l.prompt_input.y - (8.0 * s) as i32,
@@ -914,17 +835,6 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
         s,
         hov(Widget::FolderInput),
     );
-    draw_single_line(
-        canvas,
-        fonts,
-        l.branch_input,
-        &state.branch,
-        state.focus == Some(Field::Branch),
-        "send-…",
-        !state.worktree,
-        s,
-        hov(Widget::BranchInput),
-    );
     draw_prompt(canvas, view, state, state.focus == Some(Field::Prompt));
     draw_single_line(
         canvas,
@@ -972,42 +882,10 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
         draw_centered(canvas, fonts, r, "…", 22.0 * s, rgb(0xdfe4f2), true);
     }
 
-    draw_checkbox(canvas, view, state);
-
-    // Worktree path preview.
-    let folder_exp = expand_folder(state.folder.text());
-    let preview_text = if folder_exp.is_empty() {
-        "Worktree: —".to_string()
-    } else {
-        let project_name = if state.project.text().trim().is_empty() {
-            basename_of(Path::new(&folder_exp))
-        } else {
-            state.project.text().trim().to_string()
-        };
-        let branch = state.branch.text().trim();
-        let p = worktree_path(
-            Path::new(&folder_exp),
-            &config.worktree_pattern,
-            branch,
-            &project_name,
-        );
-        format!("Worktree: {}", p.display())
-    };
-    fonts.draw_text(
-        canvas,
-        &preview_text,
-        l.path_preview.x as f32,
-        l.path_preview.y as f32 + 16.0 * s,
-        13.0 * s,
-        if state.worktree { MUTED } else { DISABLED_TEXT },
-        false,
-        Some(l.path_preview),
-    );
-
     // Template placeholders hint.
     fonts.draw_text(
         canvas,
-        "Плейсхолдеры: $folder $project $prompt $agent $worktree $branch $title $image",
+        "Плейсхолдеры: $folder $project $prompt $agent $title $image",
         l.template_hint.x as f32,
         l.template_hint.y as f32 + 14.0 * s,
         12.5 * s,
@@ -1561,35 +1439,6 @@ fn attempt_start(
         redraw(x11, res, canvas, view, state, config)?;
         return Ok(StartResult::Stay);
     }
-    let mut branch = state.branch.text().trim().to_string();
-    if state.worktree {
-        if let Err(e) = validate_branch(&branch) {
-            state.set_message_error(format!("Некорректная ветка: {e}"));
-            redraw(x11, res, canvas, view, state, config)?;
-            return Ok(StartResult::Stay);
-        }
-    } else if branch.is_empty() {
-        branch = default_branch();
-    }
-
-    let mut effective_worktree = folder.clone();
-    if state.worktree {
-        let wt_path = worktree_path(&folder_path, &config.worktree_pattern, &branch, &project);
-        state.message = Some(("Создаю worktree…".to_string(), false));
-        redraw(x11, res, canvas, view, state, config)?;
-        x11.flush();
-        match create_worktree(&folder_path, &wt_path, &branch) {
-            Ok(created) => {
-                effective_worktree = created.display().to_string();
-            }
-            Err(e) => {
-                state.set_message_error(format!("Ошибка создания worktree: {e}"));
-                redraw(x11, res, canvas, view, state, config)?;
-                return Ok(StartResult::Stay);
-            }
-        }
-    }
-
     let image_path = match save_shot(cropped) {
         Ok(p) => p,
         Err(e) => {
@@ -1606,8 +1455,6 @@ fn attempt_start(
         folder: folder.clone(),
         prompt,
         agent: agent.clone(),
-        worktree: effective_worktree,
-        branch: branch.clone(),
         title: format!("send-to-claude: {project}"),
         image: image_str,
     };
@@ -1619,7 +1466,6 @@ fn attempt_start(
 
     config.agent = agent;
     config.template = template.clone();
-    config.worktree = state.worktree;
     config.upsert_project(&project, &folder);
     if let Err(e) = config.save(cfg_path) {
         eprintln!("warning: failed to save config {}: {e}", cfg_path.display());
@@ -1702,11 +1548,9 @@ pub fn run_form(
     let mut state = FormState {
         project: TextEdit::new(""),
         folder: TextEdit::new(""),
-        branch: TextEdit::new(default_branch()),
         prompt: TextEdit::new(""),
         agent: TextEdit::new(config.agent.clone()),
         template: TextEdit::new(config.template.clone()),
-        worktree: config.worktree,
         auto_project: true,
         focus: Some(Field::Prompt),
         hover: Hover::None,
@@ -1764,7 +1608,7 @@ pub fn run_form(
                         }
                     }
                     XK_TAB => {
-                        state.focus = Some(cycle_focus(state.focus, !shift, state.worktree));
+                        state.focus = Some(cycle_focus(state.focus, !shift));
                         if state.focus == Some(Field::Prompt) {
                             ensure_prompt_cursor_visible(&mut state, &view);
                         }
@@ -1872,9 +1716,22 @@ pub fn run_form(
                         if ctrl && (keysym == 0x76 || keysym == 0x56) {
                             if let Some(text) = x11.request_clipboard(res.win, &mut pending) {
                                 if let Some(f) = state.focus {
-                                    if !(f == Field::Branch && !state.worktree) {
-                                        let allow_nl = f == Field::Prompt;
-                                        state.field_mut(f).insert_text(&text, allow_nl);
+                                    let allow_nl = f == Field::Prompt;
+                                    state.field_mut(f).insert_text(&text, allow_nl);
+                                    if f == Field::Project {
+                                        state.auto_project = false;
+                                    }
+                                    if f == Field::Prompt {
+                                        ensure_prompt_cursor_visible(&mut state, &view);
+                                    }
+                                    need_redraw = true;
+                                }
+                            }
+                        } else if !ctrl {
+                            if let Some(ch) = keysym_to_char(keysym) {
+                                if !ch.is_control() {
+                                    if let Some(f) = state.focus {
+                                        state.field_mut(f).insert_char(ch);
                                         if f == Field::Project {
                                             state.auto_project = false;
                                         }
@@ -1882,25 +1739,6 @@ pub fn run_form(
                                             ensure_prompt_cursor_visible(&mut state, &view);
                                         }
                                         need_redraw = true;
-                                    }
-                                }
-                            }
-                        } else if !ctrl {
-                            if let Some(ch) = keysym_to_char(keysym) {
-                                if !ch.is_control() {
-                                    if let Some(f) = state.focus {
-                                        if f == Field::Branch && !state.worktree {
-                                            // disabled
-                                        } else {
-                                            state.field_mut(f).insert_char(ch);
-                                            if f == Field::Project {
-                                                state.auto_project = false;
-                                            }
-                                            if f == Field::Prompt {
-                                                ensure_prompt_cursor_visible(&mut state, &view);
-                                            }
-                                            need_redraw = true;
-                                        }
                                     }
                                 }
                             }
@@ -2012,7 +1850,7 @@ pub fn run_form(
                             state.hover = Hover::None;
                             need_redraw = true;
                         } else {
-                            match view.layout.hit(mx, my, state.worktree) {
+                            match view.layout.hit(mx, my) {
                                 Some(Widget::ProjectInput) => {
                                     let was_focused = state.focus == Some(Field::Project);
                                     state.focus = Some(Field::Project);
@@ -2058,28 +1896,6 @@ pub fn run_form(
                                     state.dir_picker = Some(DirPicker::open(start));
                                     state.hover = Hover::None;
                                     need_redraw = true;
-                                }
-                                Some(Widget::WorktreeCheck) => {
-                                    state.worktree = !state.worktree;
-                                    if !state.worktree && state.focus == Some(Field::Branch) {
-                                        state.focus = Some(Field::Prompt);
-                                    }
-                                    need_redraw = true;
-                                }
-                                Some(Widget::BranchInput) => {
-                                    if state.worktree {
-                                        let was_focused = state.focus == Some(Field::Branch);
-                                        state.focus = Some(Field::Branch);
-                                        set_cursor_from_x_single(
-                                            &mut state.branch,
-                                            view.layout.branch_input,
-                                            mx,
-                                            view.fonts,
-                                            view.scale,
-                                            was_focused,
-                                        );
-                                        need_redraw = true;
-                                    }
                                 }
                                 Some(Widget::PromptInput) => {
                                     state.focus = Some(Field::Prompt);
@@ -2177,7 +1993,7 @@ pub fn run_form(
                         Hover::None
                     }
                 } else {
-                    match view.layout.hit(mx, my, state.worktree) {
+                    match view.layout.hit(mx, my) {
                         Some(w) => Hover::Widget(w),
                         None => Hover::None,
                     }
@@ -2236,39 +2052,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn focus_cycles_and_skips_disabled_branch() {
-        assert_eq!(cycle_focus(None, true, true), Field::Prompt);
-        assert_eq!(cycle_focus(Some(Field::Prompt), true, true), Field::Agent);
-        assert_eq!(
-            cycle_focus(Some(Field::Template), true, true),
-            Field::Project
-        );
-        assert_eq!(
-            cycle_focus(Some(Field::Project), false, true),
-            Field::Template
-        );
-        assert_eq!(cycle_focus(Some(Field::Folder), true, true), Field::Branch);
-        assert_eq!(cycle_focus(Some(Field::Folder), true, false), Field::Prompt);
-        assert_eq!(
-            cycle_focus(Some(Field::Prompt), false, false),
-            Field::Folder
-        );
-        assert_eq!(cycle_focus(Some(Field::Branch), true, false), Field::Prompt);
+    fn focus_cycles_all_fields() {
+        assert_eq!(cycle_focus(None, true), Field::Prompt);
+        assert_eq!(cycle_focus(None, false), Field::Template);
+        assert_eq!(cycle_focus(Some(Field::Prompt), true), Field::Agent);
+        assert_eq!(cycle_focus(Some(Field::Template), true), Field::Project);
+        assert_eq!(cycle_focus(Some(Field::Project), false), Field::Template);
+        assert_eq!(cycle_focus(Some(Field::Folder), true), Field::Prompt);
+        assert_eq!(cycle_focus(Some(Field::Prompt), false), Field::Folder);
     }
 
     #[test]
     fn layout_hit_testing() {
         let l = Layout::new(1600, 900, 1.0);
-        assert_eq!(l.hit(600, 120, true), Some(Widget::ProjectInput));
-        assert_eq!(l.hit(1520, 130, true), Some(Widget::ProjectBtn));
-        assert_eq!(l.hit(1520, 200, true), Some(Widget::FolderBtn));
-        assert_eq!(l.hit(600, 250, true), Some(Widget::WorktreeCheck));
-        assert_eq!(l.hit(600, 320, true), Some(Widget::BranchInput));
-        assert_eq!(l.hit(600, 320, false), None);
-        assert_eq!(l.hit(600, 450, true), Some(Widget::PromptInput));
-        assert_eq!(l.hit(1400, 850, true), Some(Widget::StartBtn));
-        assert_eq!(l.hit(1250, 850, true), Some(Widget::CancelBtn));
-        assert_eq!(l.hit(30, 30, true), None);
+        assert_eq!(l.hit(600, 120), Some(Widget::ProjectInput));
+        assert_eq!(l.hit(1520, 130), Some(Widget::ProjectBtn));
+        assert_eq!(l.hit(1520, 200), Some(Widget::FolderBtn));
+        // Lower right-card row is now part of the prompt field.
+        assert_eq!(l.hit(600, 250), None);
+        assert_eq!(l.hit(600, 320), Some(Widget::PromptInput));
+        assert_eq!(l.hit(600, 450), Some(Widget::PromptInput));
+        assert_eq!(l.hit(1400, 850), Some(Widget::StartBtn));
+        assert_eq!(l.hit(1250, 850), Some(Widget::CancelBtn));
+        assert_eq!(l.hit(30, 30), None);
     }
 
     #[test]
@@ -2335,7 +2141,7 @@ mod tests {
         let Ok(fonts) = Fonts::load() else {
             return;
         };
-        let msg = "git worktree add failed: fatal: a branch named 'send-test' already exists and something very long follows here\nline two\nline three\nline four";
+        let msg = "launch failed: a very long error message that should wrap and be ellipsized after three lines\nline two\nline three\nline four";
         let lines = status_lines(&fonts, msg, 14.5, 500.0, 3);
         assert!(lines.len() <= 3);
         assert_eq!(lines.len(), 3);
