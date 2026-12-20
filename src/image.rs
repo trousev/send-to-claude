@@ -115,8 +115,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
 
 /// Load and decode a PNG file from disk.
 pub fn load_png(path: &Path) -> Result<RgbaImage, String> {
-    let file = File::open(path)
-        .map_err(|e| format!("failed to open image {}: {e}", path.display()))?;
+    let file =
+        File::open(path).map_err(|e| format!("failed to open image {}: {e}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut bytes)
@@ -239,10 +239,8 @@ pub fn scale_bilinear(img: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
             let p11 = ((y1 * img.width + x1) * 4) as usize;
             let di = (y as usize * dst_w as usize + x as usize) * 4;
             for c in 0..4 {
-                let top = img.pixels[p00 + c] as f32 * (1.0 - wx)
-                    + img.pixels[p10 + c] as f32 * wx;
-                let bot = img.pixels[p01 + c] as f32 * (1.0 - wx)
-                    + img.pixels[p11 + c] as f32 * wx;
+                let top = img.pixels[p00 + c] as f32 * (1.0 - wx) + img.pixels[p10 + c] as f32 * wx;
+                let bot = img.pixels[p01 + c] as f32 * (1.0 - wx) + img.pixels[p11 + c] as f32 * wx;
                 let v = top * (1.0 - wy) + bot * wy;
                 out.pixels[di + c] = v.round().clamp(0.0, 255.0) as u8;
             }
@@ -318,9 +316,15 @@ mod tests {
             vec![1, 2, 3, 255, 4, 5, 6, 255]
         );
         let gray = encode_raw(2, 1, png::ColorType::Grayscale, &[10, 200]);
-        assert_eq!(decode_png(&gray).unwrap().pixels, vec![10, 10, 10, 255, 200, 200, 200, 255]);
+        assert_eq!(
+            decode_png(&gray).unwrap().pixels,
+            vec![10, 10, 10, 255, 200, 200, 200, 255]
+        );
         let ga = encode_raw(2, 1, png::ColorType::GrayscaleAlpha, &[50, 128, 99, 0]);
-        assert_eq!(decode_png(&ga).unwrap().pixels, vec![50, 50, 50, 128, 99, 99, 99, 0]);
+        assert_eq!(
+            decode_png(&ga).unwrap().pixels,
+            vec![50, 50, 50, 128, 99, 99, 99, 0]
+        );
     }
 
     #[test]
@@ -358,7 +362,10 @@ mod tests {
         assert_eq!(near.get_pixel(3, 3), Some([255, 255, 255, 255]));
         let solid = RgbaImage::new_filled(3, 3, [10, 20, 30, 255]);
         let scaled = scale_bilinear(&solid, 7, 5);
-        assert!(scaled.pixels.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+        assert!(scaled
+            .pixels
+            .chunks_exact(4)
+            .all(|p| p == [10, 20, 30, 255]));
         assert_eq!(scale_bilinear(&img, 0, 3).width, 0);
     }
 }

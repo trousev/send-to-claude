@@ -200,7 +200,10 @@ mod tests {
 
     #[test]
     fn render_prompt_cases() {
-        assert_eq!(render_prompt("  hello  ", "/tmp/a.png"), "hello\n\nScreenshot: /tmp/a.png");
+        assert_eq!(
+            render_prompt("  hello  ", "/tmp/a.png"),
+            "hello\n\nScreenshot: /tmp/a.png"
+        );
         assert_eq!(render_prompt("hello", ""), "hello");
         assert_eq!(
             render_prompt("   ", "/tmp/a.png"),
@@ -244,7 +247,10 @@ mod tests {
     fn unknown_vars_are_left_untouched_and_boundaries_respected() {
         let c = ctx();
         let out = expand_template("echo $HOME $promptX ${nope} $1 $$ $title", &c).unwrap();
-        assert_eq!(out, format!("echo $HOME $promptX ${{nope}} $1 $$ '{}'", c.title));
+        assert_eq!(
+            out,
+            format!("echo $HOME $promptX ${{nope}} $1 $$ '{}'", c.title)
+        );
     }
 
     #[test]
@@ -264,7 +270,7 @@ mod tests {
             ..Default::default()
         };
         let out = expand_template("printf %s $prompt", &c).unwrap();
-        let output = Command::new("sh").arg("-c").arg(format!("{out}")).output().unwrap();
+        let output = Command::new("sh").arg("-c").arg(out).output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), c.prompt);
     }

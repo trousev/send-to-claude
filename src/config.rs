@@ -125,8 +125,12 @@ impl Config {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create config directory {}: {e}", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create config directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
             }
         }
         fs::write(path, self.to_text())
@@ -329,11 +333,13 @@ weird = "a \"quoted\" value"
     fn roundtrip_save_load_and_parent_dirs() {
         let dir = temp_path("roundtrip");
         let path = dir.join("nested").join("config.toml");
-        let mut c = Config::default();
-        c.agent = "claude --model 'opus'".to_string();
-        c.template = "wezterm start --cwd $worktree -- $agent -p $prompt".into();
-        c.worktree = false;
-        c.worktree_pattern = "~/wt/{project}/{branch}".into();
+        let mut c = Config {
+            agent: "claude --model 'opus'".to_string(),
+            template: "wezterm start --cwd $worktree -- $agent -p $prompt".into(),
+            worktree: false,
+            worktree_pattern: "~/wt/{project}/{branch}".into(),
+            ..Default::default()
+        };
         c.set_project("proj one", "/home/user/my project");
         c.upsert_project("proj2", "/tmp/p2");
         c.set_project("proj2", "/tmp/p2b");
@@ -353,12 +359,12 @@ weird = "a \"quoted\" value"
         assert_eq!(name, "foo");
         assert_eq!(c.get_project("foo"), Some("/home/me/src/foo/"));
         assert_eq!(c.find_project_by_folder("/home/me/src/foo"), Some("foo"));
-        assert_eq!(c.find_or_create_project_for_folder("/home/me/src/foo"), "foo");
-        // Basename collision gets a suffix.
         assert_eq!(
-            c.find_or_create_project_for_folder("/other/foo"),
-            "foo-2"
+            c.find_or_create_project_for_folder("/home/me/src/foo"),
+            "foo"
         );
+        // Basename collision gets a suffix.
+        assert_eq!(c.find_or_create_project_for_folder("/other/foo"), "foo-2");
         assert_eq!(c.projects.len(), 2);
         c.set_project("foo", "/new/location");
         assert_eq!(c.get_project("foo"), Some("/new/location"));

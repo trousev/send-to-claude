@@ -16,8 +16,8 @@ use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
-pub use crate::image::{load_png, RgbaImage};
 use crate::image::decode_png;
+pub use crate::image::{load_png, RgbaImage};
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -29,18 +29,20 @@ pub const PORTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Capture the full screen via the desktop portal.
 pub fn capture_screen() -> Result<RgbaImage, String> {
-    let conn = Connection::session()
-        .map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
+    let conn =
+        Connection::session().map_err(|e| format!("failed to connect to session D-Bus: {e}"))?;
 
     let unique = conn
         .unique_name()
         .ok_or_else(|| "D-Bus connection has no unique name".to_string())?
         .to_string();
     let sender = unique.trim_start_matches(':').replace('.', "_");
-    let token = format!("stc{}_{}", std::process::id(), crate::timeutil::unix_nanos());
-    let request_path = format!(
-        "/org/freedesktop/portal/desktop/request/{sender}/{token}"
+    let token = format!(
+        "stc{}_{}",
+        std::process::id(),
+        crate::timeutil::unix_nanos()
     );
+    let request_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
 
     // Subscribe to the expected Response signal *before* invoking Screenshot.
     let rule = MatchRule::builder()
@@ -64,7 +66,9 @@ pub fn capture_screen() -> Result<RgbaImage, String> {
             let msg = match msg {
                 Ok(m) => m,
                 Err(e) => {
-                    let _ = tx.send(Err(format!("D-Bus error while waiting for screenshot: {e}")));
+                    let _ = tx.send(Err(format!(
+                        "D-Bus error while waiting for screenshot: {e}"
+                    )));
                     return;
                 }
             };
@@ -150,8 +154,8 @@ pub fn capture_screen() -> Result<RgbaImage, String> {
     let uri_value = results
         .remove("uri")
         .ok_or_else(|| "screenshot portal response did not contain a uri".to_string())?;
-    let uri = String::try_from(uri_value)
-        .map_err(|e| format!("invalid uri in portal response: {e}"))?;
+    let uri =
+        String::try_from(uri_value).map_err(|e| format!("invalid uri in portal response: {e}"))?;
     let path = uri_to_path(&uri)?;
 
     let bytes = fs::read(&path)
@@ -216,10 +220,7 @@ mod tests {
             "file:///home/user/%D0%98%D0%B7%D0%BE%D0%B1%D1%80%D0%B0%D0%B6%D0%B5%D0%BD%D0%B8%D1%8F/Screenshot-2.png",
         )
         .unwrap();
-        assert_eq!(
-            p,
-            PathBuf::from("/home/user/Изображения/Screenshot-2.png")
-        );
+        assert_eq!(p, PathBuf::from("/home/user/Изображения/Screenshot-2.png"));
         assert_eq!(
             uri_to_path("file://localhost/tmp/a%20b.png").unwrap(),
             PathBuf::from("/tmp/a b.png")

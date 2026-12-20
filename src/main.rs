@@ -1,13 +1,15 @@
 //! send-to-claude entry point.
 //!
-//! Phase 1: core library plus a small CLI for testing capture / config /
-//! template expansion. The X11 overlay + form GUI is implemented later.
+//! Thin CLI: argument parsing and dispatch to the X11 GUI (`ui::run`) or the
+//! phase-1 CLI helpers (`--capture`, `--print-config`, `--dry-run`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod ui;
+
 use send_to_claude::config::Config;
-use send_to_claude::image::{load_png, save_png};
+use send_to_claude::image::save_png;
 use send_to_claude::paths;
 use send_to_claude::screenshot::capture_screen;
 use send_to_claude::template::{expand_template, render_prompt, LaunchContext};
@@ -28,6 +30,7 @@ struct Args {
     prompt: Option<String>,
     branch: Option<String>,
     title: Option<String>,
+    select: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -41,9 +44,7 @@ fn parse_args() -> Result<Args, String> {
         let mut take_value = |name: &str| -> Result<String, String> {
             match inline.clone() {
                 Some(v) => Ok(v),
-                None => it
-                    .next()
-                    .ok_or_else(|| format!("missing value for {name}")),
+                None => it.next().ok_or_else(|| format!("missing value for {name}")),
             }
         };
         match flag.as_str() {
@@ -60,6 +61,7 @@ fn parse_args() -> Result<Args, String> {
             "--prompt" => args.prompt = Some(take_value("--prompt")?),
             "--branch" => args.branch = Some(take_value("--branch")?),
             "--title" => args.title = Some(take_value("--title")?),
+            "--select" => args.select = Some(take_value("--select")?),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -74,20 +76,29 @@ fn print_help() {
          USAGE:\n\
          \tsend-to-claude [OPTIONS]\n\
          \n\
+         Without options the GUI starts immediately: the screen is captured via\n\
+         the XDG portal, a fullscreen overlay lets you drag a selection, then a\n\
+         form asks for project/folder/prompt and launches the agent.\n\
+         \n\
          OPTIONS:\n\
          \t-h, --help                 Print this help\n\
          \t-V, --version              Print version\n\
          \t--config <path>            Config file (default: {config})\n\
-         \t--screenshot <png>         Use an existing PNG instead of live capture\n\
+         \t--screenshot <png>         Use an existing PNG instead of live capture (GUI)\n\
+         \t--select x,y,w,h           Skip drag and crop this source-image rectangle (GUI)\n\
          \t--capture <out.png>        Capture the screen via portal to a PNG and exit\n\
          \t--print-config             Print the effective config and exit\n\
-         \t--dry-run                  Print selected data and expanded command, do not launch\n\
+         \t--dry-run                  CLI mode: print selected data and expanded command, do not launch\n\
          \t--project <name>           Project for --dry-run\n\
          \t--prompt <text>            Prompt for --dry-run\n\
          \t--branch <branch>          Branch for --dry-run (default: send-YYYYMMDD-HHMMSS)\n\
          \t--title <title>            Window title for --dry-run\n\
          \n\
-         Without options the GUI will be started (not implemented in phase 1).",
+         HOTKEY:\n\
+         \tThe app has no built-in global hotkey. Bind a GNOME custom shortcut\n\
+         \t(Settings -> Keyboard -> Custom Shortcuts) to the binary path.\n\
+         \n\
+         --dry-run is CLI-only and takes precedence over --screenshot/--select.",
         config = paths::config_path().display()
     );
 }
@@ -166,12 +177,7 @@ fn run() -> Result<ExitCode, String> {
     if let Some(out) = &args.capture {
         let img = capture_screen()?;
         save_png(out, &img)?;
-        println!(
-            "captured {}x{} -> {}",
-            img.width,
-            img.height,
-            out.display()
-        );
+        println!("captured {}x{} -> {}", img.width, img.height, out.display());
         return Ok(ExitCode::SUCCESS);
     }
     if args.print_config {
@@ -183,21 +189,44 @@ fn run() -> Result<ExitCode, String> {
         dry_run(&args, &cfg_path)?;
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(shot) = &args.screenshot {
-        let img = load_png(shot)?;
-        println!(
-            "loaded screenshot {}x{} from {}",
-            img.width,
-            img.height,
-            shot.display()
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
+    let select = match &args.select {
+        Some(raw) => Some(parse_select(raw)?),
+        None => None,
+    };
+    let ui_opts = ui::UiOptions {
+        screenshot: args.screenshot.clone(),
+        select,
+        config: cfg_path,
+    };
+    let code = ui::run(ui_opts)?;
+    Ok(ExitCode::from(code.clamp(0, 255) as u8))
+}
 
-    eprintln!(
-        "send-to-claude {VERSION}: GUI not implemented yet (phase 1). See --help for CLI test options."
-    );
-    Ok(ExitCode::SUCCESS)
+fn parse_select(raw: &str) -> Result<(i32, i32, u32, u32), String> {
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.len() != 4 {
+        return Err(format!("invalid --select value {raw:?}: expected x,y,w,h"));
+    }
+    let x: i32 = parts[0]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --select x: {:?}", parts[0]))?;
+    let y: i32 = parts[1]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --select y: {:?}", parts[1]))?;
+    let w: i32 = parts[2]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --select w: {:?}", parts[2]))?;
+    let h: i32 = parts[3]
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --select h: {:?}", parts[3]))?;
+    if w <= 0 || h <= 0 {
+        return Err("--select width and height must be positive".into());
+    }
+    Ok((x, y, w as u32, h as u32))
 }
 
 fn main() -> ExitCode {

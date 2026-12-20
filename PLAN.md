@@ -24,28 +24,32 @@ terminal.
    - Git worktree helpers (validation, path pattern, creation, default branch).
    - Minimal CLI for testing: `--capture`, `--screenshot`, `--print-config`,
      `--dry-run`, `--help`, `--version`.
-2. **Phase 2: X11 overlay**
-   - Capture screen immediately on startup, open an override-redirect
-     fullscreen window (`DISPLAY` / `x11rb`), draw the frozen screenshot,
-     dim it, show crosshair + live selection rectangle, support Esc cancel and
-     mouse drag.
-   - On release: crop selection (clamped), save shot via `save_shot`, proceed.
-3. **Phase 3: form window**
-   - Left: cropped screenshot preview (scaled with `scale_bilinear`).
-   - Right: project name <-> repo folder picker/link, branch field +
-     "create worktree" toggle, prompt textarea, agent command line, template
-     preview (optional).
-   - Custom framebuffer grid rendered with `RgbaImage`, blitted via
-     `x11rb` + XPutImage; text via `ab_glyph` + `paths::find_font()`.
-   - Keyboard/mouse focus handling, scroll in prompt, clipboard paste if
-     available (X11 selection).
-4. **Phase 4: launch + polish**
-   - Ensure project exists in config (`find_or_create_project_for_folder`),
-     optionally create worktree (`create_worktree`), render prompt with saved
-     shot path, expand template, launch detached, save config if changed,
-     exit.
-   - Error dialog/state for failed git worktree creation or empty agent.
-   - Release build, binary size check, manual end-to-end run.
+2. **Phase 2: X11 overlay — DONE**
+   - Immediate capture on startup (portal), override-redirect fullscreen
+     window, frozen screenshot, 50% X11 stipple dimming, hint banner,
+     crosshair cursor, live selection rectangle with incremental bright/dim
+     redraws; Esc/right-click cancel, tiny click resets, drag selects.
+   - Window->image coordinate mapping proportional with clamping; crop on
+     release; `--select x,y,w,h` skips the overlay.
+3. **Phase 3: form window — DONE**
+   - Logical 1600x900 layout scaled by `clamp(root_h/1440, 1..2)` and capped
+     to fit the screen; dark card UI with bilinear preview, dimensions,
+     project field + dropdown, folder field + built-in directory picker,
+     worktree checkbox/branch/path preview, prompt textarea with wrapping +
+     scroll + click caret, agent, template + placeholder hint, status line,
+     Отмена/Начать buttons.
+   - Custom RGBA framebuffer blitted via `x11rb` in strips; `ab_glyph` text
+     with regular/bold system font (Cyrillic supported); X11 keymap +
+     embedded legacy Cyrillic keysym table; Tab focus cycle, mouse hover/click,
+     wheel scroll, X11 CLIPBOARD paste (Ctrl+V), blinking-free bright caret.
+4. **Phase 4: launch + polish — DONE**
+   - Validation errors stay in form (red); save shot via `save_shot`;
+     worktree creation with "Создаю worktree…" progress; project auto-derived
+     from folder basename; config upsert + save best-effort; detached launch;
+     app exits immediately.
+   - Release build (~1.7 MB), unit tests for UI logic, manual real-display
+     end-to-end checks (drag selection, Russian typing, folder picker,
+     project dropdown, error state, clipboard paste, worktree creation).
 
 ## UX flow
 
@@ -76,7 +80,7 @@ may appear the first time).
 
 ## Module map (`src/`)
 
-- `lib.rs` — re-exports modules for the UI binary.
+- `lib.rs` — re-exports core modules for the UI binary.
 - `config.rs` — `Config` load/save/parse; defaults; projects as ordered
   `Vec<(String, String)>`; project lookup/upsert/find-or-create helpers.
 - `paths.rs` — `config_dir`, `config_path`, `data_dir`, `shots_dir`,
@@ -90,7 +94,20 @@ may appear the first time).
   `expand_template`, `launch`.
 - `worktree.rs` — `sanitize_branch`, `validate_branch`, `is_git_repo`,
   `worktree_path`, `default_branch`, `create_worktree`.
-- `main.rs` — phase-1 CLI stub; later hosts GUI wiring.
+- `main.rs` — thin CLI: argument parsing + dispatch to CLI helpers or `ui::run`.
+- `ui/mod.rs` — GUI entry (`UiOptions`, capture/load, `--select`, run overlay →
+  form).
+- `ui/x11.rs` — X11 connection/window/GC/cursor/stipple, strip blits, keymap,
+  clipboard request.
+- `ui/keys.rs` — keysym→Unicode (ASCII/Unicode/legacy Cyrillic), keymap lookup,
+  UTF-8 `TextEdit`, soft wrapping and vertical cursor movement.
+- `ui/keysym_cyrillic.rs` — generated from `/usr/include/X11/keysymdef.h`.
+- `ui/gfx.rs` — RGBA canvas primitives (rounded cards/buttons) and `ab_glyph`
+  text rendering/measuring.
+- `ui/selection.rs` — fullscreen overlay state machine, dim/bright redraws,
+  coordinate mapping, hint.
+- `ui/form.rs` — form layout, rendering, hit-testing, popups (project dropdown,
+  directory picker), editing/shortcuts, start/validation/worktree/launch logic.
 
 ## Placeholders
 

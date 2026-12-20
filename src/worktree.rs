@@ -26,10 +26,14 @@ pub fn validate_branch(branch: &str) -> Result<(), String> {
         return Err("branch name is empty".into());
     }
     if branch.trim() != branch {
-        return Err(format!("branch name has leading/trailing whitespace: {branch:?}"));
+        return Err(format!(
+            "branch name has leading/trailing whitespace: {branch:?}"
+        ));
     }
     if branch.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("branch name contains whitespace or control characters: {branch:?}"));
+        return Err(format!(
+            "branch name contains whitespace or control characters: {branch:?}"
+        ));
     }
     if branch.contains("..") {
         return Err(format!("branch name must not contain '..': {branch}"));
@@ -38,14 +42,18 @@ pub fn validate_branch(branch: &str) -> Result<(), String> {
         return Err(format!("branch name must not start with '-': {branch}"));
     }
     if branch.starts_with('/') || branch.ends_with('/') {
-        return Err(format!("branch name must not start or end with '/': {branch}"));
+        return Err(format!(
+            "branch name must not start or end with '/': {branch}"
+        ));
     }
     if branch.ends_with('.') || branch.ends_with(".lock") || branch == "@" || branch == "HEAD" {
         return Err(format!("invalid branch name: {branch}"));
     }
     if branch.contains("//")
         || branch.contains("@{")
-        || branch.chars().any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        || branch
+            .chars()
+            .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
     {
         return Err(format!("invalid branch name: {branch}"));
     }
@@ -84,10 +92,7 @@ fn expand_tilde(pattern: &str) -> PathBuf {
 /// sanitized for paths), `{project}`. A leading `~` is expanded to `$HOME`.
 /// Relative patterns are resolved against the repository's parent directory.
 pub fn worktree_path(repo: &Path, pattern: &str, branch: &str, project: &str) -> PathBuf {
-    let repo_name = repo
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("repo");
+    let repo_name = repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
     let expanded = pattern
         .replace("{repo}", repo_name)
         .replace("{branch}", &sanitize_branch(branch))
@@ -126,7 +131,10 @@ pub fn create_worktree(repo: &Path, path: &Path, branch: &str) -> Result<PathBuf
     };
 
     if path_abs.exists() {
-        return Err(format!("worktree path already exists: {}", path_abs.display()));
+        return Err(format!(
+            "worktree path already exists: {}",
+            path_abs.display()
+        ));
     }
     let branch_ref = format!("refs/heads/{branch}");
     let exists = Command::new("git")
@@ -157,7 +165,11 @@ pub fn create_worktree(repo: &Path, path: &Path, branch: &str) -> Result<PathBuf
         return Err(format!(
             "git worktree add failed: {}{}",
             stderr.trim(),
-            if stdout.trim().is_empty() { String::new() } else { format!(" ({})", stdout.trim()) }
+            if stdout.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", stdout.trim())
+            }
         ));
     }
     Ok(path_abs)
@@ -182,8 +194,21 @@ mod tests {
     fn branch_helpers() {
         assert_eq!(sanitize_branch("fix/issue-1"), "fix-issue-1");
         assert!(validate_branch("fix/1").is_ok());
-        for bad in ["", "has space", "a..b", "-lead", "x/", "/x", "a~b", "a//b", "HEAD"] {
-            assert!(validate_branch(bad).is_err(), "expected {bad:?} to be rejected");
+        for bad in [
+            "",
+            "has space",
+            "a..b",
+            "-lead",
+            "x/",
+            "/x",
+            "a~b",
+            "a//b",
+            "HEAD",
+        ] {
+            assert!(
+                validate_branch(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
         }
         let b = default_branch();
         assert!(b.starts_with("send-"));
@@ -214,8 +239,18 @@ mod tests {
         let repo = base.join("demo");
         fs::create_dir_all(&repo).unwrap();
         let run = |args: &[&str]| {
-            let o = Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap();
-            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&o.stderr)
+            );
         };
         run(&["init", "-q"]);
         run(&["config", "user.email", "test@example.com"]);

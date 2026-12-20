@@ -1,0 +1,355 @@
+//! Fullscreen selection overlay on an override-redirect X11 window.
+
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{
+    ButtonPressEvent, ButtonReleaseEvent, EventMask, KeyPressEvent, MotionNotifyEvent,
+};
+use x11rb::protocol::Event;
+
+use send_to_claude::image::{crop_rect, scale_nearest, RgbaImage};
+
+use crate::ui::gfx::{rgb, Canvas, Fonts, Rect};
+use crate::ui::keys::XK_ESCAPE;
+use crate::ui::x11::{Cursors, WindowRes, X11};
+
+pub enum SelectionOutcome {
+    Selected(RgbaImage),
+    Cancelled,
+}
+
+/// Map a window-space selection rectangle to source-image pixel coordinates
+/// proportionally, clamping to the image bounds.
+/// Returns `(x, y, w, h)` in source image pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn map_selection_to_image(
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    win_w: u32,
+    win_h: u32,
+    img_w: u32,
+    img_h: u32,
+) -> (i32, i32, u32, u32) {
+    if win_w == 0 || win_h == 0 || img_w == 0 || img_h == 0 || rw <= 0 || rh <= 0 {
+        return (0, 0, 0, 0);
+    }
+    let x0 = rx.clamp(0, win_w as i32) as i64;
+    let y0 = ry.clamp(0, win_h as i32) as i64;
+    let x1 = (rx + rw).clamp(0, win_w as i32) as i64;
+    let y1 = (ry + rh).clamp(0, win_h as i32) as i64;
+    if x1 <= x0 || y1 <= y0 {
+        return (0, 0, 0, 0);
+    }
+    // Round to nearest pixel edges and clamp.
+    let ix0 = ((x0 * img_w as i64 + win_w as i64 / 2) / win_w as i64).clamp(0, img_w as i64) as i32;
+    let iy0 = ((y0 * img_h as i64 + win_h as i64 / 2) / win_h as i64).clamp(0, img_h as i64) as i32;
+    let ix1 = ((x1 * img_w as i64 + win_w as i64 / 2) / win_w as i64).clamp(0, img_w as i64) as i32;
+    let iy1 = ((y1 * img_h as i64 + win_h as i64 / 2) / win_h as i64).clamp(0, img_h as i64) as i32;
+    (
+        ix0,
+        iy0,
+        (ix1 - ix0).max(0) as u32,
+        (iy1 - iy0).max(0) as u32,
+    )
+}
+
+fn build_hint(fonts: &Fonts, scale: f32) -> Canvas {
+    let text = "Выделите область  ·  Esc / ПКМ — отмена";
+    let font_size = 16.0 * scale;
+    let text_w = fonts.measure(text, font_size, false);
+    let pad_x = (20.0 * scale) as i32;
+    let w = (text_w.ceil() as i32 + pad_x * 2).max(100);
+    let h = (42.0 * scale) as i32;
+    let mut canvas = Canvas::new(w as u32, h as u32, rgb(0x161923));
+    // subtle border
+    canvas.stroke_rect(Rect::new(0, 0, w, h), 1, rgb(0x3b4258));
+    let baseline = (h as f32 * 0.5) + font_size * 0.36;
+    fonts.draw_text(
+        &mut canvas,
+        text,
+        pad_x as f32 / 2.0 + (w as f32 - text_w) / 2.0 - (pad_x as f32 / 4.0),
+        baseline,
+        font_size,
+        rgb(0xe6e9f2),
+        false,
+        None,
+    );
+    canvas
+}
+
+fn draw_border(x11: &X11, res: &WindowRes, rect: Rect, color: [u8; 3]) {
+    let t = 3.max((2.0 * x11.scale()) as i32);
+    let r = Rect::new(rect.x, rect.y, rect.w, rect.h);
+    x11.fill_rect(res, Rect::new(r.x, r.y, r.w, t), color);
+    x11.fill_rect(res, Rect::new(r.x, r.y + r.h - t, r.w, t), color);
+    x11.fill_rect(res, Rect::new(r.x, r.y + t, t, r.h - 2 * t), color);
+    x11.fill_rect(
+        res,
+        Rect::new(r.x + r.w - t, r.y + t, t, r.h - 2 * t),
+        color,
+    );
+}
+
+fn blit_hint(x11: &X11, res: &WindowRes, hint: &Canvas) {
+    let dx = (res.width as i32 - hint.width as i32) / 2;
+    let dy = (28.0 * x11.scale()) as i32;
+    let _ = x11.blit_canvas(res, hint, dx, dy);
+}
+
+fn normalize_rect(x0: i32, y0: i32, x1: i32, y1: i32, max_w: i32, max_h: i32) -> Rect {
+    let x0 = x0.clamp(0, max_w.saturating_sub(1));
+    let y0 = y0.clamp(0, max_h.saturating_sub(1));
+    let x1 = x1.clamp(0, max_w);
+    let y1 = y1.clamp(0, max_h);
+    let left = x0.min(x1);
+    let top = y0.min(y1);
+    let right = x0.max(x1);
+    let bottom = y0.max(y1);
+    Rect::new(left, top, (right - left).max(0), (bottom - top).max(0))
+}
+
+pub fn run_overlay(
+    x11: &X11,
+    source: &RgbaImage,
+    fonts: &Fonts,
+    cursors: &Cursors,
+) -> Result<SelectionOutcome, String> {
+    let win_w = x11.width as u32;
+    let win_h = x11.height as u32;
+    let display_owned;
+    let display: &RgbaImage = if source.width == win_w && source.height == win_h {
+        source
+    } else {
+        display_owned = scale_nearest(source, win_w, win_h);
+        &display_owned
+    };
+
+    let keymap = x11.keymap()?;
+    let res = x11.create_window(
+        0,
+        0,
+        x11.width,
+        x11.height,
+        EventMask::EXPOSURE
+            | EventMask::KEY_PRESS
+            | EventMask::BUTTON_PRESS
+            | EventMask::BUTTON_RELEASE
+            | EventMask::POINTER_MOTION
+            | EventMask::BUTTON1_MOTION
+            | EventMask::STRUCTURE_NOTIFY,
+        cursors.crosshair,
+    )?;
+    x11.map_and_focus(&res);
+    let hint = build_hint(fonts, x11.scale());
+
+    let full = Rect::new(0, 0, x11.width as i32, x11.height as i32);
+    let paint_full = || -> Result<(), String> {
+        x11.blit_rgba_region(
+            res.win,
+            res.gc,
+            display,
+            0,
+            0,
+            display.width,
+            display.height,
+            0,
+            0,
+        )?;
+        x11.dim_rect(&res, full);
+        blit_hint(x11, &res, &hint);
+        x11.flush();
+        Ok(())
+    };
+    paint_full()?;
+
+    let mut drag_start: Option<(i32, i32)> = None;
+    let mut cur_rect: Option<Rect> = None;
+
+    let result = loop {
+        let ev = match x11.conn.wait_for_event() {
+            Ok(ev) => ev,
+            Err(e) => {
+                x11.destroy_window(res);
+                return Err(format!("X11 event error: {e}"));
+            }
+        };
+        match ev {
+            Event::Expose(e) if e.window == res.win => {
+                paint_full()?;
+            }
+            Event::KeyPress(KeyPressEvent { detail, state, .. }) if true => {
+                let shift = (u16::from(state) & 1) != 0;
+                let keysym = keymap.keysym(detail, shift);
+                if keysym == XK_ESCAPE {
+                    break SelectionOutcome::Cancelled;
+                }
+            }
+            Event::ButtonPress(ButtonPressEvent {
+                detail,
+                event_x,
+                event_y,
+                ..
+            }) => {
+                x11.focus(res.win);
+                match detail {
+                    1 => {
+                        drag_start = Some((event_x as i32, event_y as i32));
+                    }
+                    3 => break SelectionOutcome::Cancelled,
+                    _ => {}
+                }
+            }
+            Event::MotionNotify(MotionNotifyEvent {
+                event_x, event_y, ..
+            }) => {
+                if let Some((sx, sy)) = drag_start {
+                    let new_rect = normalize_rect(
+                        sx,
+                        sy,
+                        event_x as i32,
+                        event_y as i32,
+                        x11.width as i32,
+                        x11.height as i32,
+                    );
+                    if cur_rect.as_ref() != Some(&new_rect) {
+                        if let Some(old) = cur_rect {
+                            let pad = 6;
+                            let expanded = Rect::new(
+                                old.x - pad,
+                                old.y - pad,
+                                old.w + pad * 2,
+                                old.h + pad * 2,
+                            );
+                            let clamped = Rect::new(
+                                expanded.x.max(0),
+                                expanded.y.max(0),
+                                (expanded.x + expanded.w).min(x11.width as i32) - expanded.x.max(0),
+                                (expanded.y + expanded.h).min(x11.height as i32)
+                                    - expanded.y.max(0),
+                            );
+                            x11.dim_rect(&res, clamped);
+                        }
+                        if new_rect.w > 0 && new_rect.h > 0 {
+                            let _ = x11.blit_rgba_region(
+                                res.win,
+                                res.gc,
+                                display,
+                                new_rect.x as u32,
+                                new_rect.y as u32,
+                                new_rect.w as u32,
+                                new_rect.h as u32,
+                                new_rect.x,
+                                new_rect.y,
+                            );
+                            draw_border(x11, &res, new_rect, [0x60, 0xa5, 0xfa]);
+                        }
+                        blit_hint(x11, &res, &hint);
+                        x11.flush();
+                        cur_rect = Some(new_rect);
+                    }
+                }
+            }
+            Event::ButtonRelease(ButtonReleaseEvent {
+                detail,
+                event_x,
+                event_y,
+                ..
+            }) => {
+                if detail == 1 {
+                    if let Some((sx, sy)) = drag_start.take() {
+                        let ex = event_x as i32;
+                        let ey = event_y as i32;
+                        let dx = (ex - sx).abs();
+                        let dy = (ey - sy).abs();
+                        if dx < 4 || dy < 4 {
+                            // Tiny click: reset selection, keep waiting.
+                            if let Some(old) = cur_rect.take() {
+                                let pad = 6;
+                                let clamped = Rect::new(
+                                    (old.x - pad).max(0),
+                                    (old.y - pad).max(0),
+                                    (old.x + old.w + pad).min(x11.width as i32)
+                                        - (old.x - pad).max(0),
+                                    (old.y + old.h + pad).min(x11.height as i32)
+                                        - (old.y - pad).max(0),
+                                );
+                                x11.dim_rect(&res, clamped);
+                                blit_hint(x11, &res, &hint);
+                                x11.flush();
+                            }
+                            continue;
+                        }
+                        let rect =
+                            normalize_rect(sx, sy, ex, ey, x11.width as i32, x11.height as i32);
+                        let (ix, iy, iw, ih) = map_selection_to_image(
+                            rect.x,
+                            rect.y,
+                            rect.w,
+                            rect.h,
+                            win_w,
+                            win_h,
+                            source.width,
+                            source.height,
+                        );
+                        if iw >= 2 && ih >= 2 {
+                            let cropped = crop_rect(source, ix, iy, iw, ih);
+                            if cropped.width > 0 && cropped.height > 0 {
+                                break SelectionOutcome::Selected(cropped);
+                            }
+                        }
+                        // Degenerate selection: reset and stay in overlay.
+                        if let Some(old) = cur_rect.take() {
+                            let pad = 6;
+                            let clamped = Rect::new(
+                                (old.x - pad).max(0),
+                                (old.y - pad).max(0),
+                                (old.x + old.w + pad).min(x11.width as i32) - (old.x - pad).max(0),
+                                (old.y + old.h + pad).min(x11.height as i32) - (old.y - pad).max(0),
+                            );
+                            x11.dim_rect(&res, clamped);
+                            blit_hint(x11, &res, &hint);
+                            x11.flush();
+                        }
+                    }
+                }
+            }
+            Event::Error(e) => eprintln!("X11 error (selection): {e:?}"),
+            _ => {}
+        }
+    };
+
+    x11.destroy_window(res);
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_selection_proportional_and_clamped() {
+        assert_eq!(
+            map_selection_to_image(100, 50, 200, 100, 400, 200, 800, 600),
+            (200, 150, 400, 300)
+        );
+        // Out of bounds gets clamped.
+        let (x, y, w, h) = map_selection_to_image(-50, -20, 100, 40, 100, 100, 100, 100);
+        assert_eq!((x, y, w, h), (0, 0, 50, 20));
+        // Non-1:1 window vs image.
+        let (x, y, w, h) = map_selection_to_image(0, 0, 100, 100, 1000, 1000, 4000, 2000);
+        assert_eq!((x, y, w, h), (0, 0, 400, 200));
+        assert_eq!(
+            map_selection_to_image(0, 0, 0, 10, 100, 100, 100, 100),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn normalize_rect_orders_and_clamps() {
+        let r = normalize_rect(50, 80, 10, 20, 100, 100);
+        assert_eq!(r, Rect::new(10, 20, 40, 60));
+        let r2 = normalize_rect(-5, -5, 200, 200, 100, 100);
+        assert_eq!(r2, Rect::new(0, 0, 100, 100));
+    }
+}
