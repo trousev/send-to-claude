@@ -119,7 +119,7 @@ impl Layout {
         let prompt_input = r(584.0, 286.0, 964.0, 260.0);
         let agent_input = r(584.0, 612.0, 964.0, 42.0);
         let template_input = r(584.0, 696.0, 964.0, 42.0);
-        let template_hint = r(584.0, 744.0, 964.0, 44.0);
+        let template_hint = r(584.0, 744.0, 964.0, 60.0);
         let cancel_btn = r(1196.0, 832.0, 160.0, 52.0);
         let start_btn = r(1372.0, 832.0, 200.0, 52.0);
         let status_rect = r(28.0, 820.0, 1140.0, 72.0);
@@ -883,26 +883,25 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
     }
 
     // Template placeholders hint.
-    fonts.draw_text(
-        canvas,
+    for (i, line) in [
         "Плейсхолдеры: $folder $project $prompt $agent $title $image",
-        l.template_hint.x as f32,
-        l.template_hint.y as f32 + 14.0 * s,
-        12.5 * s,
-        MUTED,
-        false,
-        Some(l.template_hint),
-    );
-    fonts.draw_text(
-        canvas,
-        "Значения shell-экранируются (кавычки не нужны), $agent вставляется как есть.",
-        l.template_hint.x as f32,
-        l.template_hint.y as f32 + 33.0 * s,
-        12.5 * s,
-        MUTED,
-        false,
-        Some(l.template_hint),
-    );
+        "JSON (внутри '...'): $folder_json $project_json $prompt_json $agent_json $title_json $image_json",
+        "Обычные — shell-экранированы, $agent как есть; JSON — без внешних кавычек, $agent_json — массив argv.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        fonts.draw_text(
+            canvas,
+            line,
+            l.template_hint.x as f32,
+            l.template_hint.y as f32 + (14.0 + i as f32 * 19.0) * s,
+            12.5 * s,
+            MUTED,
+            false,
+            Some(l.template_hint),
+        );
+    }
 
     // Status / error area: three lines (with descenders), clipped with ellipsis.
     if let Some((msg, is_error)) = &state.message {

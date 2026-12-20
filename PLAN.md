@@ -134,13 +134,28 @@ may appear the first time).
 
 ## Placeholders
 
-Available in the launch template as `$name` or `${name}`. All values are
+Available in the launch template as `$name` or `${name}`. Regular values are
 single-quoted shell-escaped except `$agent`, which is inserted raw so it may
 include flags (e.g. `claude --dangerously-skip-permissions`). Unknown
 variables such as `$HOME` are left untouched. `$name` requires a boundary
 after the name (not alphanumeric/`_`); use `${name}` when concatenating.
+Longer names (`*_json`) are matched before short prefixes.
 
-| Placeholder | Value | Quoting |
+JSON placeholders (`*_json`) substitute JSON string **content** without
+surrounding quotes, escaped per RFC 8259 (`"`, `\`, `\b`, `\f`, `\n`, `\r`,
+`\t`, other `<0x20` as `\u00xx`; non-ASCII UTF-8 preserved), and are also
+single-quote-shell-safe: every `'` becomes `'\''` for a context already inside
+a single-quoted shell string. Use them inside single-quoted JSON, e.g.
+`herdr-app do 'worktree.new {"repo":"$folder_json","task":"$prompt_json"}'`
+(not double-quoted shell strings, no extra quotes around the placeholder).
+`$agent_json` substitutes a complete JSON array of argv tokens (no outer
+quotes) from shell-like splitting of the agent command (whitespace, single and
+double quotes, backslash escapes; unbalanced quotes/empty argv are errors).
+Its JSON text is also `'` → `'\''` shell-safe inside single-quoted JSON, so an
+apostrophe in an agent arg stays valid JSON after shell parsing. Write it as
+`"argv":$agent_json`.
+
+| Placeholder | Value | Quoting / context |
 |---|---|---|
 | `$project` | project name | shell-quoted |
 | `$folder` | repository folder | shell-quoted |
@@ -148,6 +163,12 @@ after the name (not alphanumeric/`_`); use `${name}` when concatenating.
 | `$agent` | agent command | **raw** (trusted, non-empty required) |
 | `$title` | window title | shell-quoted |
 | `$image` | screenshot file path | shell-quoted |
+| `$folder_json` | folder as JSON string content, no quotes | inside single-quoted JSON |
+| `$project_json` | project name as JSON string content, no quotes | inside single-quoted JSON |
+| `$prompt_json` | prompt as JSON string content, no quotes | inside single-quoted JSON |
+| `$agent_json` | full JSON array of agent argv tokens | inside single-quoted JSON, no outer quotes |
+| `$title_json` | title as JSON string content, no quotes | inside single-quoted JSON |
+| `$image_json` | screenshot path as JSON string content, no quotes | inside single-quoted JSON |
 
 Prompt rendering (`render_prompt`): trims user prompt; if non-empty and image
 path present appends `\n\nScreenshot: <path>`; if empty uses
@@ -186,13 +207,38 @@ myproject = /home/trousev/src/myproject
 - `Config::save` creates parent directories and writes atomically (temp file +
   rename); loading never writes.
 
+## Интеграция с Herdr (worktree.new)
+
+Default template remains the generic terminal launcher. For the real external
+orchestrator Herdr CLI, use this ready-to-use config (no Herdr-specific code in
+the app; it is generic template support):
+
+```text
+agent = limited 4G 2CPU -- pi
+template = herdr-app do 'worktree.new {"repo":"$folder_json","name":"$project_json","argv":$agent_json,"task":"$prompt_json"}'
+```
+
+- `repo` = `$folder_json` (Herdr expands `~`); `name` = `$project_json` (space
+  title and branch slug); optional `"folder":"Common"` may be added inside the
+  JSON for a sidebar folder.
+- `$agent_json` splits the agent string shell-like into a JSON argv array:
+  `limited 4G 2CPU -- pi` → `["limited","4G","2CPU","--","pi"]`.
+- `task` = `$prompt_json`, which includes `\n\nScreenshot: <path>` when an
+  image is passed (via `render_prompt`).
+- JSON placeholders return string content without outer quotes and are safe
+  inside a single-quoted shell JSON document; write `"key":"$prompt_json"` and
+  `"argv":$agent_json` (the latter is already an array). Do not use
+  double-quoted shell strings for the JSON document.
+- `herdr-app do` returns immediately and Herdr creates the worktree/space/agent
+  asynchronously; `send-to-claude` exits immediately after spawning it.
+
 ## Worktrees (external)
 
 Built-in worktree creation is out of scope and intentionally removed. Users who
 want a worktree create it in their launch template or through an external
-orchestrator; `send-to-claude` launches with cwd `$folder` and exposes
-`$project`, `$folder`, `$prompt`, `$agent`, `$title`, `$image` (and matching
-`SEND_TO_CLAUDE_*` env vars).
+orchestrator (such as Herdr above); `send-to-claude` launches with cwd
+`$folder` and exposes `$project`, `$folder`, `$prompt`, `$agent`, `$title`,
+`$image` plus the `*_json` variants (and matching `SEND_TO_CLAUDE_*` env vars).
 
 ## Screenshot details
 
@@ -212,7 +258,9 @@ orchestrator; `send-to-claude` launches with cwd `$folder` and exposes
 - Unit tests (`cargo test`): config parsing/round-trip/order/quotes/project
   helpers; tiny in-memory PNG encode/decode for RGBA/RGB/gray/gray-alpha;
   crop clamping; scaling; prompt rendering; shell quoting/expansion including
-  spaces, quotes, `$`, newlines, unknown vars and shell-safety; URI decoding;
+  spaces, quotes, `$`, newlines, unknown vars and shell-safety; JSON
+  placeholders, shell single-quote escaping, agent argv tokenizer and Herdr
+  `worktree.new` round-trip through `sh` without injection; URI decoding;
   config legacy worktree migration; launch cwd/env; UI focus/layout/hit tests.
 - Manual/CLI: `cargo run -- --capture /tmp/shot.png` verifies live portal
   capture (expect 3840x2160 PNG on this machine, no leftover file in
