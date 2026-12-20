@@ -14,7 +14,7 @@ use send_to_claude::paths;
 use send_to_claude::screenshot::capture_screen;
 use send_to_claude::template::{expand_template, render_prompt, LaunchContext};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("SEND_TO_CLAUDE_VERSION");
 
 #[derive(Default)]
 struct Args {

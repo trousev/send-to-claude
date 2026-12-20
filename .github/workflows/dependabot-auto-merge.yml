@@ -1,0 +1,73 @@
+name: Dependabot Auto-merge
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
+
+jobs:
+  test-and-merge:
+    name: Test and merge Dependabot PR
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test and build
+        run: |
+          set -euo pipefail
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Merge PR and trigger release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          set -euo pipefail
+          if ! gh pr merge --auto --squash --delete-branch "$PR_URL"; then
+            echo "Auto-merge could not be enabled; trying immediate squash merge"
+            gh pr merge --squash --delete-branch "$PR_URL"
+          fi
+
+          state=""
+          for _ in $(seq 1 30); do
+            state="$(gh pr view "$PR_URL" --json state -q .state)"
+            if [ "$state" = "MERGED" ]; then
+              break
+            fi
+            if [ "$state" = "CLOSED" ]; then
+              echo "error: Dependabot PR was closed without merging" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$state" != "MERGED" ]; then
+            echo "error: Dependabot PR did not merge within timeout (state: $state)" >&2
+            exit 1
+          fi
+
+          # Push events caused by GITHUB_TOKEN do not trigger workflows, so
+          # explicitly dispatch the release workflow for the new main commit.
+          gh workflow run release.yml --ref main
+          echo "Merged and dispatched release.yml for main"

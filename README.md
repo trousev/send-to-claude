@@ -50,13 +50,33 @@ scripts/build-appimage.sh
 `squashfs-tools` (`mksquashfs`); `appimagetool` при необходимости скачивается в
 `~/.cache/send-to-claude-tools/` (можно указать свой через `APPIMAGETOOL=/path`).
 
-Релизы собираются в GitHub Actions (`.github/workflows/release.yml`, Ubuntu 22.04,
-x86_64):
+### Версионирование и релизы
 
-- пуш тега вида `v*` (например `v0.1.0`) запускает тесты, сборку AppImage и
-  публикацию GitHub Release с ассетом `send-to-claude-<версия>-x86_64.AppImage`;
-- ручной запуск workflow (`workflow_dispatch`) собирает AppImage и загружает его
-  как артефакт `send-to-claude-AppImage` (хранится 30 дней).
+Версия формируется автоматически из количества коммитов в `main`:
+`1.0.<номер_коммита>`, например `1.0.12` (переменная окружения
+`SEND_TO_CLAUDE_VERSION` может переопределить версию при сборке; без `.git`
+используется версия из `Cargo.toml`). Номер также выводится в
+`--version`/`--help`.
+
+Релизы собираются автоматически в GitHub Actions (`.github/workflows/release.yml`,
+Ubuntu 22.04, x86_64) при каждом пуше в `main` (то есть достаточно слить PR в
+`main`):
+
+- workflow считает `git rev-list --count HEAD`, выставляет
+  `SEND_TO_CLAUDE_VERSION=1.0.<N>`, запускает тесты, собирает AppImage
+  `send-to-claude-1.0.<N>-x86_64.AppImage`, проверяет его `--version` и
+  публикует GitHub Release с тегом `v1.0.<N>`;
+- повторный запуск/перезапуск workflow идемпотентно обновляет существующий
+  релиз и перезаписывает ассет;
+- ручной запуск (`workflow_dispatch`) публикует/обновляет релиз для текущего
+  `main` и загружает AppImage также как артефакт workflow (хранится 30 дней).
+
+[Dependabot](.github/dependabot.yml) ежедневно проверяет обновления `cargo` и
+`github-actions`. PR от Dependabot автоматически тестируются и сливаются в `main`
+workflow `.github/workflows/dependabot-auto-merge.yml` (squash + удаление ветки),
+после чего релиз для нового коммита выпускается автоматически. PR с изменениями
+workflow-файлов также обрабатываются через auto-merge, а релиз запускается
+явным `workflow_dispatch`.
 
 ## Использование
 

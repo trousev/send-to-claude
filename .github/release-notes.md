@@ -16,5 +16,6 @@ chmod +x send-to-claude-*-x86_64.AppImage
 - Для AI-метаданных (DeepInfra) нужен системный `curl`. Остальные runtime-зависимости —
   стандартные `libc`/`libgcc`, системные шрифты и X11/XWayland.
 - Конфигурация хранится в `~/.config/send-to-claude/config.toml`.
-- Сборка: Ubuntu 22.04 x86_64, свежий стабильный Rust; ассет собирается из
-  тега `v*` через GitHub Actions.
+- Сборка: Ubuntu 22.04 x86_64, свежий стабильный Rust; версия `1.0.<N>`
+  считается по числу коммитов в `main`, релиз публикуется автоматически при
+  пуше в `main` через GitHub Actions.

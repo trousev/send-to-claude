@@ -21,11 +21,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+if [[ -n "${SEND_TO_CLAUDE_VERSION:-}" ]]; then
+    VERSION="$SEND_TO_CLAUDE_VERSION"
+else
+    commit_count="$(git rev-list --count HEAD 2>/dev/null || true)"
+    if [[ "$commit_count" =~ ^[0-9]+$ ]] && [[ "$commit_count" -gt 0 ]]; then
+        VERSION="1.0.${commit_count}"
+    else
+        VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+    fi
+fi
 if [[ -z "$VERSION" ]]; then
-    echo "error: could not read version from Cargo.toml" >&2
+    echo "error: could not determine version (SEND_TO_CLAUDE_VERSION, git, Cargo.toml)" >&2
     exit 1
 fi
+export SEND_TO_CLAUDE_VERSION="$VERSION"
 
 ARCH="x86_64"
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"

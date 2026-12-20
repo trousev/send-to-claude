@@ -2,12 +2,15 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
 
 env:
   APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -20,6 +23,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute version from commit count
+        run: |
+          set -euo pipefail
+          count="$(git rev-list --count HEAD)"
+          version="1.0.${count}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "SEND_TO_CLAUDE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "TAG=v${version}" >> "$GITHUB_ENV"
+          echo "Version: $version (commits in main: $count)"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,51 +56,72 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Build release binary and verify version
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          actual="$(./target/release/send-to-claude --version)"
+          expected="send-to-claude ${VERSION}"
+          echo "Binary version: $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
+
       - name: Build AppImage
         run: ./scripts/build-appimage.sh
 
       - name: Verify AppImage and smoke test
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          assets=(dist/send-to-claude-*-x86_64.AppImage)
-          if [ "${#assets[@]}" -ne 1 ]; then
-            echo "error: expected exactly one AppImage in dist/, found ${#assets[@]}" >&2
+          asset="dist/send-to-claude-${VERSION}-x86_64.AppImage"
+          if [ ! -f "$asset" ]; then
+            echo "error: expected AppImage at $asset" >&2
             ls -la dist >&2 || true
             exit 1
           fi
-          asset="${assets[0]}"
           size="$(stat -c '%s' "$asset")"
           if [ "$size" -le 512000 ]; then
             echo "error: AppImage is suspiciously small ($size bytes): $asset" >&2
             exit 1
           fi
           file "$asset"
-          APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --version
+          actual="$(APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --version)"
+          expected="send-to-claude ${VERSION}"
+          echo "AppImage version: $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "error: expected '$expected', got '$actual'" >&2
+            exit 1
+          fi
           echo "ASSET=$asset" >> "$GITHUB_ENV"
           echo "Verified $asset ($size bytes)"
 
       - name: Upload workflow artifact
-        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
-          name: send-to-claude-AppImage
-          path: dist/send-to-claude-*-x86_64.AppImage
+          name: send-to-claude-${{ env.VERSION }}-AppImage
+          path: dist/send-to-claude-${{ env.VERSION }}-x86_64.AppImage
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          title="send-to-claude ${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; uploading asset with --clobber"
+            echo "Release $TAG already exists; updating asset with --clobber"
             gh release upload "$TAG" "$ASSET" --clobber
+            gh release edit "$TAG" --title "$title" --notes-file .github/release-notes.md
+          elif git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists; creating release for it"
+            gh release create "$TAG" "$ASSET" \
+              --title "$title" \
+              --notes-file .github/release-notes.md
           else
             gh release create "$TAG" "$ASSET" \
-              --title "send-to-claude $TAG" \
-              --notes-file .github/release-notes.md
+              --title "$title" \
+              --notes-file .github/release-notes.md \
+              --target "$GITHUB_SHA"
           fi
           echo "Release URL: $(gh release view "$TAG" --json url --jq .url)"
