@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -17,9 +19,9 @@ use send_to_claude::template::{expand_template, launch, render_prompt, LaunchCon
 
 use crate::ui::gfx::{rgb, Canvas, Color, Fonts, Rect};
 use crate::ui::keys::{
-    keysym_to_char, move_cursor_vertical, wrap_lines, TextEdit, WrapLine, XK_BACKSPACE, XK_DELETE,
-    XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_KP_ENTER, XK_LEFT, XK_NEXT, XK_PRIOR, XK_RETURN,
-    XK_RIGHT, XK_TAB, XK_UP,
+    keysym_to_char, move_cursor_vertical, wrap_lines, KeyState, TextEdit, WrapLine, XK_BACKSPACE,
+    XK_DELETE, XK_DOWN, XK_END, XK_ESCAPE, XK_HOME, XK_KP_ENTER, XK_LEFT, XK_NEXT, XK_PRIOR,
+    XK_RETURN, XK_RIGHT, XK_TAB, XK_UP,
 };
 use crate::ui::x11::{Cursors, WindowRes, X11};
 
@@ -1266,18 +1268,6 @@ fn draw_dir_picker(canvas: &mut Canvas, view: &View, state: &FormState, dp: &Dir
 
 // ---------- Event helpers ----------
 
-fn state_shift(state: x11rb::protocol::xproto::KeyButMask) -> bool {
-    (u16::from(state) & 1) != 0
-}
-
-fn state_ctrl(state: x11rb::protocol::xproto::KeyButMask) -> bool {
-    (u16::from(state) & 4) != 0
-}
-
-fn keymap_shift(km_state: x11rb::protocol::xproto::KeyButMask) -> bool {
-    state_shift(km_state)
-}
-
 fn redraw(
     x11: &X11,
     res: &WindowRes,
@@ -1287,7 +1277,10 @@ fn redraw(
     config: &Config,
 ) -> Result<(), String> {
     draw_form(canvas, view, state, config);
-    x11.blit_canvas(res, canvas, 0, 0)
+    // Upload into the hidden backing pixmap, then atomically present it.
+    x11.blit_canvas(res, canvas, 0, 0)?;
+    x11.present_full(res);
+    Ok(())
 }
 
 fn set_cursor_from_x_single(
@@ -1492,6 +1485,7 @@ pub fn run_form(
     cropped: RgbaImage,
     cfg_path: &Path,
     cursors: &Cursors,
+    backdrop: Option<WindowRes>,
 ) -> Result<FormOutcome, String> {
     let mut scale = x11.scale();
     // Ensure the logical 1600x900 window always fits on screen.
@@ -1514,10 +1508,12 @@ pub fn run_form(
             | EventMask::BUTTON_PRESS
             | EventMask::BUTTON_RELEASE
             | EventMask::POINTER_MOTION
-            | EventMask::STRUCTURE_NOTIFY,
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::FOCUS_CHANGE,
         cursors.arrow,
+        false,
+        "send-to-claude",
     )?;
-    x11.map_and_focus(&res);
     let keymap = x11.keymap()?;
     let layout = Layout::new(win_w as i32, win_h as i32, scale);
 
@@ -1561,9 +1557,39 @@ pub fn run_form(
     ensure_prompt_cursor_visible(&mut state, &view);
 
     let mut canvas = Canvas::new(win_w as u32, win_h as u32, BG);
-    redraw(x11, &res, &mut canvas, &view, &state, &config)?;
+    // Draw the complete first frame into the hidden backing pixmap before the
+    // window is mapped, then keep the selection overlay behind it until the
+    // form is on screen and focused.
+    draw_form(&mut canvas, &view, &state, &config);
+    x11.blit_canvas(&res, &canvas, 0, 0)?;
+    x11.present_and_focus(&res);
+    let debug_keys = env::var_os("S2C_DEBUG_KEYS").is_some();
 
     let mut pending: VecDeque<Event> = VecDeque::new();
+    if let Some(bd) = backdrop {
+        // Wait until the WM has actually mapped the form so removing the
+        // fullscreen backdrop cannot reveal the desktop for a frame.
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let mut mapped = false;
+        while !mapped && Instant::now() < deadline {
+            match x11.conn.poll_for_event() {
+                Ok(Some(Event::MapNotify(e))) if e.window == res.win => {
+                    mapped = true;
+                }
+                Ok(Some(other)) => pending.push_back(other),
+                Ok(None) => thread::sleep(Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+        x11.present_full(&res);
+        if mapped {
+            x11.focus(res.win);
+        }
+        x11.destroy_window(bd);
+        if mapped {
+            x11.focus(res.win);
+        }
+    }
 
     let outcome = loop {
         let ev = if let Some(e) = pending.pop_front() {
@@ -1582,16 +1608,46 @@ pub fn run_form(
 
         match ev {
             Event::Expose(e) if e.window == res.win => {
-                need_redraw = true;
+                x11.present_full(&res);
+            }
+            Event::MapNotify(e) if e.window == res.win => {
+                x11.focus(res.win);
+            }
+            Event::ClientMessage(e)
+                if e.window == res.win
+                    && e.type_ == x11.atom_wm_protocols
+                    && e.data.as_data32()[0] == x11.atom_wm_delete =>
+            {
+                break FormOutcome::Cancelled;
             }
             Event::KeyPress(KeyPressEvent {
                 detail,
                 state: km_state,
                 ..
             }) => {
-                let shift = keymap_shift(km_state);
-                let ctrl = state_ctrl(km_state);
-                let keysym = keymap.keysym(detail, shift);
+                let xkb = x11.key_state();
+                let st = KeyState {
+                    shift: xkb.shift || (u16::from(km_state) & 1) != 0,
+                    caps: xkb.caps || (u16::from(km_state) & 2) != 0,
+                    ctrl: xkb.ctrl || (u16::from(km_state) & 4) != 0,
+                    group: xkb.group,
+                };
+                let shift = st.shift;
+                let ctrl = st.ctrl;
+                let keysym = keymap.keysym_with(detail, st);
+                if debug_keys {
+                    eprintln!(
+                        "S2C_DEBUG_KEYS form keycode={} state={:#x} shift={} caps={} ctrl={} group={} keysym={:#x} char={:?}",
+                        detail,
+                        u16::from(km_state),
+                        st.shift,
+                        st.caps,
+                        st.ctrl,
+                        st.group,
+                        keysym,
+                        keysym_to_char(keysym)
+                    );
+                }
                 match keysym {
                     XK_ESCAPE => {
                         if state.dir_picker.is_some() {

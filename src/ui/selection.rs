@@ -1,4 +1,4 @@
-//! Fullscreen selection overlay on an override-redirect X11 window.
+//! Fullscreen selection overlay on a WM-managed fullscreen X11 window.
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -9,7 +9,7 @@ use x11rb::protocol::Event;
 use send_to_claude::image::{crop_rect, scale_nearest, RgbaImage};
 
 use crate::ui::gfx::{rgb, Canvas, Fonts, Rect};
-use crate::ui::keys::XK_ESCAPE;
+use crate::ui::keys::{KeyState, XK_ESCAPE};
 use crate::ui::x11::{Cursors, WindowRes, X11};
 
 pub enum SelectionOutcome {
@@ -54,6 +54,57 @@ pub fn map_selection_to_image(
     )
 }
 
+/// Precompute a smooth darkened copy of the screenshot (no stipple dithering).
+fn dim_image(img: &RgbaImage) -> RgbaImage {
+    let mut pixels = vec![0u8; img.pixels.len()];
+    for (src, dst) in img.pixels.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+        dst[0] = ((src[0] as u32 * 46) / 100) as u8;
+        dst[1] = ((src[1] as u32 * 46) / 100) as u8;
+        dst[2] = ((src[2] as u32 * 46) / 100) as u8;
+        dst[3] = 255;
+    }
+    RgbaImage {
+        width: img.width,
+        height: img.height,
+        pixels,
+    }
+}
+
+fn clip_rect(rect: Rect, max_w: i32, max_h: i32) -> Rect {
+    let x0 = rect.x.max(0);
+    let y0 = rect.y.max(0);
+    let x1 = (rect.x + rect.w).min(max_w);
+    let y1 = (rect.y + rect.h).min(max_h);
+    Rect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+}
+
+fn expand_rect(rect: Rect, pad: i32, max_w: i32, max_h: i32) -> Rect {
+    clip_rect(
+        Rect::new(
+            rect.x - pad,
+            rect.y - pad,
+            rect.w + pad * 2,
+            rect.h + pad * 2,
+        ),
+        max_w,
+        max_h,
+    )
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    if a.w <= 0 || a.h <= 0 {
+        return b;
+    }
+    if b.w <= 0 || b.h <= 0 {
+        return a;
+    }
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    Rect::new(x0, y0, x1 - x0, y1 - y0)
+}
+
 fn build_hint(fonts: &Fonts, scale: f32) -> Canvas {
     let text = "Выделите область  ·  Esc / ПКМ — отмена";
     let font_size = 16.0 * scale;
@@ -78,8 +129,12 @@ fn build_hint(fonts: &Fonts, scale: f32) -> Canvas {
     canvas
 }
 
+fn border_thickness(x11: &X11) -> i32 {
+    3.max((2.0 * x11.scale()) as i32)
+}
+
 fn draw_border(x11: &X11, res: &WindowRes, rect: Rect, color: [u8; 3]) {
-    let t = 3.max((2.0 * x11.scale()) as i32);
+    let t = border_thickness(x11);
     let r = Rect::new(rect.x, rect.y, rect.w, rect.h);
     x11.fill_rect(res, Rect::new(r.x, r.y, r.w, t), color);
     x11.fill_rect(res, Rect::new(r.x, r.y + r.h - t, r.w, t), color);
@@ -91,10 +146,15 @@ fn draw_border(x11: &X11, res: &WindowRes, rect: Rect, color: [u8; 3]) {
     );
 }
 
-fn blit_hint(x11: &X11, res: &WindowRes, hint: &Canvas) {
+fn hint_rect(x11: &X11, res: &WindowRes, hint: &Canvas) -> Rect {
     let dx = (res.width as i32 - hint.width as i32) / 2;
     let dy = (28.0 * x11.scale()) as i32;
-    let _ = x11.blit_canvas(res, hint, dx, dy);
+    Rect::new(dx, dy, hint.width as i32, hint.height as i32)
+}
+
+fn blit_hint(x11: &X11, res: &WindowRes, hint: &Canvas) {
+    let r = hint_rect(x11, res, hint);
+    let _ = x11.blit_canvas(res, hint, r.x, r.y);
 }
 
 fn normalize_rect(x0: i32, y0: i32, x1: i32, y1: i32, max_w: i32, max_h: i32) -> Rect {
@@ -109,12 +169,38 @@ fn normalize_rect(x0: i32, y0: i32, x1: i32, y1: i32, max_w: i32, max_h: i32) ->
     Rect::new(left, top, (right - left).max(0), (bottom - top).max(0))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn restore_dim_region(
+    x11: &X11,
+    res: &WindowRes,
+    dim: &RgbaImage,
+    rect: Rect,
+) -> Result<(), String> {
+    if rect.w <= 0 || rect.h <= 0 {
+        return Ok(());
+    }
+    x11.blit_rgba_region(
+        res.back,
+        res.gc,
+        dim,
+        rect.x as u32,
+        rect.y as u32,
+        rect.w as u32,
+        rect.h as u32,
+        rect.x,
+        rect.y,
+    )
+}
+
+/// Run the selection overlay. On selection the overlay window is returned as
+/// an already-painted backdrop so the caller can keep it on screen until the
+/// form window has presented its first frame.
 pub fn run_overlay(
     x11: &X11,
     source: &RgbaImage,
     fonts: &Fonts,
     cursors: &Cursors,
-) -> Result<SelectionOutcome, String> {
+) -> Result<(SelectionOutcome, Option<WindowRes>), String> {
     let win_w = x11.width as u32;
     let win_h = x11.height as u32;
     let display_owned;
@@ -126,6 +212,8 @@ pub fn run_overlay(
     };
 
     let keymap = x11.keymap()?;
+    let hint = build_hint(fonts, x11.scale());
+    let dim = dim_image(display);
     let res = x11.create_window(
         0,
         0,
@@ -137,31 +225,24 @@ pub fn run_overlay(
             | EventMask::BUTTON_RELEASE
             | EventMask::POINTER_MOTION
             | EventMask::BUTTON1_MOTION
-            | EventMask::STRUCTURE_NOTIFY,
+            | EventMask::STRUCTURE_NOTIFY
+            | EventMask::FOCUS_CHANGE,
         cursors.crosshair,
+        true,
+        "send-to-claude — выбор области",
     )?;
-    x11.map_and_focus(&res);
-    let hint = build_hint(fonts, x11.scale());
+
+    // Compose the complete initial frame into the hidden backing pixmap.
+    x11.blit_rgba_region(res.back, res.gc, &dim, 0, 0, dim.width, dim.height, 0, 0)?;
+    blit_hint(x11, &res, &hint);
+    // Map + present + request focus; background_pixmap already contains the
+    // full frame so the first visible frame is complete.
+    x11.present_and_focus(&res);
 
     let full = Rect::new(0, 0, x11.width as i32, x11.height as i32);
-    let paint_full = || -> Result<(), String> {
-        x11.blit_rgba_region(
-            res.win,
-            res.gc,
-            display,
-            0,
-            0,
-            display.width,
-            display.height,
-            0,
-            0,
-        )?;
-        x11.dim_rect(&res, full);
-        blit_hint(x11, &res, &hint);
-        x11.flush();
-        Ok(())
-    };
-    paint_full()?;
+    let hint_rect = hint_rect(x11, &res, &hint);
+    let pad = border_thickness(x11) + 2;
+    let debug_keys = std::env::var_os("S2C_DEBUG_KEYS").is_some();
 
     let mut drag_start: Option<(i32, i32)> = None;
     let mut cur_rect: Option<Rect> = None;
@@ -176,11 +257,34 @@ pub fn run_overlay(
         };
         match ev {
             Event::Expose(e) if e.window == res.win => {
-                paint_full()?;
+                x11.copy_back_to_window(&res, full);
+                x11.flush();
             }
-            Event::KeyPress(KeyPressEvent { detail, state, .. }) if true => {
-                let shift = (u16::from(state) & 1) != 0;
-                let keysym = keymap.keysym(detail, shift);
+            Event::ClientMessage(e)
+                if e.window == res.win
+                    && e.type_ == x11.atom_wm_protocols
+                    && e.data.as_data32()[0] == x11.atom_wm_delete =>
+            {
+                break SelectionOutcome::Cancelled;
+            }
+            Event::MapNotify(e) if e.window == res.win => {
+                x11.focus(res.win);
+            }
+            Event::KeyPress(KeyPressEvent { detail, state, .. }) => {
+                let xkb = x11.key_state();
+                let ks = KeyState {
+                    shift: xkb.shift || (u16::from(state) & 1) != 0,
+                    caps: xkb.caps || (u16::from(state) & 2) != 0,
+                    ctrl: xkb.ctrl || (u16::from(state) & 4) != 0,
+                    group: xkb.group,
+                };
+                let keysym = keymap.keysym_with(detail, ks);
+                if debug_keys {
+                    eprintln!(
+                        "S2C_DEBUG_KEYS selection keycode={} state={:#x} shift={} caps={} group={} keysym={:#x}",
+                        detail, u16::from(state), ks.shift, ks.caps, ks.group, keysym
+                    );
+                }
                 if keysym == XK_ESCAPE {
                     break SelectionOutcome::Cancelled;
                 }
@@ -213,26 +317,14 @@ pub fn run_overlay(
                         x11.height as i32,
                     );
                     if cur_rect.as_ref() != Some(&new_rect) {
-                        if let Some(old) = cur_rect {
-                            let pad = 6;
-                            let expanded = Rect::new(
-                                old.x - pad,
-                                old.y - pad,
-                                old.w + pad * 2,
-                                old.h + pad * 2,
-                            );
-                            let clamped = Rect::new(
-                                expanded.x.max(0),
-                                expanded.y.max(0),
-                                (expanded.x + expanded.w).min(x11.width as i32) - expanded.x.max(0),
-                                (expanded.y + expanded.h).min(x11.height as i32)
-                                    - expanded.y.max(0),
-                            );
-                            x11.dim_rect(&res, clamped);
+                        let old_exp = cur_rect
+                            .map(|old| expand_rect(old, pad, x11.width as i32, x11.height as i32));
+                        if let Some(old) = old_exp {
+                            restore_dim_region(x11, &res, &dim, old)?;
                         }
                         if new_rect.w > 0 && new_rect.h > 0 {
-                            let _ = x11.blit_rgba_region(
-                                res.win,
+                            x11.blit_rgba_region(
+                                res.back,
                                 res.gc,
                                 display,
                                 new_rect.x as u32,
@@ -241,10 +333,17 @@ pub fn run_overlay(
                                 new_rect.h as u32,
                                 new_rect.x,
                                 new_rect.y,
-                            );
+                            )?;
                             draw_border(x11, &res, new_rect, [0x60, 0xa5, 0xfa]);
                         }
                         blit_hint(x11, &res, &hint);
+                        let mut dirty =
+                            expand_rect(new_rect, pad, x11.width as i32, x11.height as i32);
+                        if let Some(old) = old_exp {
+                            dirty = union_rect(dirty, old);
+                        }
+                        dirty = union_rect(dirty, hint_rect);
+                        x11.copy_back_to_window(&res, dirty);
                         x11.flush();
                         cur_rect = Some(new_rect);
                     }
@@ -265,17 +364,12 @@ pub fn run_overlay(
                         if dx < 4 || dy < 4 {
                             // Tiny click: reset selection, keep waiting.
                             if let Some(old) = cur_rect.take() {
-                                let pad = 6;
-                                let clamped = Rect::new(
-                                    (old.x - pad).max(0),
-                                    (old.y - pad).max(0),
-                                    (old.x + old.w + pad).min(x11.width as i32)
-                                        - (old.x - pad).max(0),
-                                    (old.y + old.h + pad).min(x11.height as i32)
-                                        - (old.y - pad).max(0),
-                                );
-                                x11.dim_rect(&res, clamped);
+                                let old_exp =
+                                    expand_rect(old, pad, x11.width as i32, x11.height as i32);
+                                restore_dim_region(x11, &res, &dim, old_exp)?;
                                 blit_hint(x11, &res, &hint);
+                                let dirty = union_rect(old_exp, hint_rect);
+                                x11.copy_back_to_window(&res, dirty);
                                 x11.flush();
                             }
                             continue;
@@ -300,15 +394,12 @@ pub fn run_overlay(
                         }
                         // Degenerate selection: reset and stay in overlay.
                         if let Some(old) = cur_rect.take() {
-                            let pad = 6;
-                            let clamped = Rect::new(
-                                (old.x - pad).max(0),
-                                (old.y - pad).max(0),
-                                (old.x + old.w + pad).min(x11.width as i32) - (old.x - pad).max(0),
-                                (old.y + old.h + pad).min(x11.height as i32) - (old.y - pad).max(0),
-                            );
-                            x11.dim_rect(&res, clamped);
+                            let old_exp =
+                                expand_rect(old, pad, x11.width as i32, x11.height as i32);
+                            restore_dim_region(x11, &res, &dim, old_exp)?;
                             blit_hint(x11, &res, &hint);
+                            let dirty = union_rect(old_exp, hint_rect);
+                            x11.copy_back_to_window(&res, dirty);
                             x11.flush();
                         }
                     }
@@ -319,8 +410,13 @@ pub fn run_overlay(
         }
     };
 
-    x11.destroy_window(res);
-    Ok(result)
+    match result {
+        SelectionOutcome::Selected(c) => Ok((SelectionOutcome::Selected(c), Some(res))),
+        SelectionOutcome::Cancelled => {
+            x11.destroy_window(res);
+            Ok((SelectionOutcome::Cancelled, None))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -351,5 +447,31 @@ mod tests {
         assert_eq!(r, Rect::new(10, 20, 40, 60));
         let r2 = normalize_rect(-5, -5, 200, 200, 100, 100);
         assert_eq!(r2, Rect::new(0, 0, 100, 100));
+    }
+
+    #[test]
+    fn dim_image_smoothly_darkens_pixels() {
+        let img = RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![100, 200, 50, 255, 255, 255, 255, 255],
+        };
+        let d = dim_image(&img);
+        assert_eq!(d.width, 2);
+        assert_eq!(d.height, 1);
+        assert_eq!(&d.pixels[0..4], &[46, 92, 23, 255]);
+        assert_eq!(&d.pixels[4..8], &[117, 117, 117, 255]);
+    }
+
+    #[test]
+    fn rect_helpers_clip_and_union() {
+        let r = expand_rect(Rect::new(2, 3, 10, 10), 4, 100, 100);
+        assert_eq!(r, Rect::new(0, 0, 16, 17));
+        let u = union_rect(Rect::new(10, 10, 5, 5), Rect::new(0, 0, 3, 3));
+        assert_eq!(u, Rect::new(0, 0, 15, 15));
+        assert_eq!(
+            union_rect(Rect::new(0, 0, 0, 0), Rect::new(2, 2, 1, 1)),
+            Rect::new(2, 2, 1, 1)
+        );
     }
 }

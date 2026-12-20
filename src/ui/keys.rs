@@ -38,12 +38,28 @@ pub fn keysym_to_char(keysym: u32) -> Option<char> {
     None
 }
 
+/// Effective keyboard state used to resolve keysyms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyState {
+    pub shift: bool,
+    pub caps: bool,
+    pub ctrl: bool,
+    /// Effective XKB layout group (0-based).
+    pub group: usize,
+}
+
 /// Keyboard mapping table fetched from the X server.
 #[derive(Clone, Debug, Default)]
 pub struct Keymap {
     pub min_keycode: u8,
     pub per_keycode: usize,
     pub syms: Vec<u32>,
+}
+
+fn is_letter_keysym(keysym: u32) -> bool {
+    keysym_to_char(keysym)
+        .map(|c| c.is_alphabetic())
+        .unwrap_or(false)
 }
 
 impl Keymap {
@@ -55,9 +71,23 @@ impl Keymap {
         }
     }
 
-    /// Keysym for `keycode` given the Shift state. Falls back to column 0 if
-    /// the shifted column is empty (NoSymbol).
+    /// Keysym for `keycode` given the Shift state only (group 0, no CapsLock).
+    #[cfg(test)]
     pub fn keysym(&self, keycode: u8, shift: bool) -> u32 {
+        self.keysym_with(
+            keycode,
+            KeyState {
+                shift,
+                ..KeyState::default()
+            },
+        )
+    }
+
+    /// Resolve `keycode` for a full keyboard state (layout group, Shift,
+    /// CapsLock). The core keyboard mapping lays out groups with two columns
+    /// (base + shifted) each; extra columns (e.g. levels/actions exposed by
+    /// XGetKeyboardMapping with per_keycode=10) do not shift group boundaries.
+    pub fn keysym_with(&self, keycode: u8, state: KeyState) -> u32 {
         if self.per_keycode == 0 || keycode < self.min_keycode {
             return 0;
         }
@@ -65,13 +95,51 @@ impl Keymap {
         if base >= self.syms.len() {
             return 0;
         }
-        if shift && self.per_keycode > 1 {
-            let s = self.syms[base + 1];
-            if s != 0 {
-                return s;
+        let end = (base + self.per_keycode).min(self.syms.len());
+        let row = &self.syms[base..end];
+        if row.is_empty() {
+            return 0;
+        }
+        let per_group = if self.per_keycode >= 2 { 2 } else { 1 };
+        let groups = (self.per_keycode / per_group).max(1);
+        let group = state.group.min(groups - 1);
+        let col = (group * per_group).min(row.len() - 1);
+        let sym_base = row[col];
+        let sym_shift = if per_group > 1 && col + 1 < row.len() {
+            row[col + 1]
+        } else {
+            0
+        };
+        // CapsLock acts like Shift on alphabetic keys (XKB type-2 keys) but
+        // must not turn digits/punctuation into their shifted symbols.
+        let caps_shift = state.caps
+            && is_letter_keysym(sym_base)
+            && (sym_shift == 0 || is_letter_keysym(sym_shift));
+        let level = if state.shift ^ caps_shift { 1 } else { 0 };
+        if level == 1 {
+            if sym_shift != 0 {
+                return sym_shift;
+            }
+            if sym_base != 0 {
+                return sym_base;
+            }
+        } else if sym_base != 0 {
+            return sym_base;
+        }
+        // Fallback: try upper level, then group 0 base/shift if NoSymbol.
+        if sym_shift != 0 {
+            return sym_shift;
+        }
+        if group != 0 {
+            let g0_base = row[0];
+            if state.shift && per_group > 1 && row.len() > 1 && row[1] != 0 {
+                return row[1];
+            }
+            if g0_base != 0 {
+                return g0_base;
             }
         }
-        self.syms[base]
+        0
     }
 }
 
@@ -339,7 +407,7 @@ mod tests {
 
     #[test]
     fn keymap_shift_fallback() {
-        // keycode 38: a / A, keycode 50: shift only (NoSymbol in col 1)
+        // keycode 38: a / A, keycode 39 Cyrillic а / А, keycode 40 empty
         let km = Keymap::from_reply(38, 2, &[0x61, 0x41, 0x06c1, 0x06e1, 0, 0]);
         assert_eq!(km.keysym(38, false), 0x61);
         assert_eq!(km.keysym(38, true), 0x41);
@@ -347,6 +415,63 @@ mod tests {
         assert_eq!(km.keysym(39, true), 0x06e1);
         assert_eq!(km.keysym(40, true), 0);
         assert_eq!(km.keysym(240, false), 0);
+    }
+
+    #[test]
+    fn keymap_two_layout_groups_shift_caps() {
+        // Real us,ru matrix shape: keycode 38 = a A Cyrillic_ef Cyrillic_EF,
+        // keycode 39 = 1 exclam 1 exclam (min keycode 38 for compactness).
+        let km = Keymap::from_reply(
+            38,
+            4,
+            &[
+                0x61, 0x41, 0x06c6, 0x06e6, // keycode 38
+                0x31, 0x21, 0x31, 0x21, // keycode 39 (digit)
+                0, 0, 0, 0, // keycode 40
+            ],
+        );
+        let st = |shift, caps, group| KeyState {
+            shift,
+            caps,
+            ctrl: false,
+            group,
+        };
+        assert_eq!(km.keysym_with(38, st(false, false, 0)), 0x61);
+        assert_eq!(km.keysym_with(38, st(true, false, 0)), 0x41);
+        assert_eq!(km.keysym_with(38, st(false, false, 1)), 0x06c6);
+        assert_eq!(km.keysym_with(38, st(true, false, 1)), 0x06e6);
+        // CapsLock toggles alphabetic keys in both groups.
+        assert_eq!(km.keysym_with(38, st(false, true, 0)), 0x41);
+        assert_eq!(km.keysym_with(38, st(true, true, 0)), 0x61);
+        assert_eq!(km.keysym_with(38, st(false, true, 1)), 0x06e6);
+        assert_eq!(km.keysym_with(38, st(true, true, 1)), 0x06c6);
+        // CapsLock does not shift digits/punctuation.
+        assert_eq!(km.keysym_with(39, st(false, true, 0)), 0x31);
+        assert_eq!(km.keysym_with(39, st(true, false, 0)), 0x21);
+        // Cyrillic keysyms map to characters.
+        assert_eq!(keysym_to_char(0x06c6), Some('ф'));
+        assert_eq!(keysym_to_char(0x06e6), Some('Ф'));
+        // Group out of range clamps to the last available group.
+        assert_eq!(km.keysym_with(38, st(false, false, 99)), 0x06c6);
+    }
+
+    #[test]
+    fn keymap_wide_matrix_real_shape() {
+        // XGetKeyboardMapping on GNOME us,ru returns per_keycode=10 with the
+        // two 2-column groups at columns 0..4; later columns are unused/extra.
+        let mut syms = vec![0u32; 10 * 3];
+        let row = 10; // keycode = min 37 + 1 = 38
+        syms[row..row + 4].copy_from_slice(&[0x61, 0x41, 0x06c6, 0x06e6]);
+        let km = Keymap::from_reply(37, 10, &syms);
+        let st = |shift, group| KeyState {
+            shift,
+            group,
+            ..KeyState::default()
+        };
+        assert_eq!(km.keysym_with(38, st(false, 0)), 0x61);
+        assert_eq!(km.keysym_with(38, st(true, 0)), 0x41);
+        assert_eq!(km.keysym_with(38, st(false, 1)), 0x06c6);
+        assert_eq!(km.keysym_with(38, st(true, 1)), 0x06e6);
     }
 
     #[test]

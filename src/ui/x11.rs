@@ -1,23 +1,27 @@
-//! Thin X11 helpers on top of x11rb: windows, cursors, image blits in strips,
-//! stipple dimming and clipboard paste.
+//! Thin X11 helpers on top of x11rb: WM-managed windows, backing pixmaps,
+//! image blits in strips, clipboard paste and XKB keyboard state.
 
 use std::collections::VecDeque;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::xkb;
 use x11rb::protocol::xproto::{
-    self, Atom, AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, ConnectionExt as _, CreateGCAux,
-    CreateWindowAux, Cursor, EventMask, FillStyle, Gcontext, ImageFormat, ImageOrder, InputFocus,
-    Pixmap, VisualClass, Window, WindowClass,
+    self, Atom, AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, ClientMessageEvent,
+    ConnectionExt as _, CreateGCAux, CreateWindowAux, Cursor, EventMask, Gcontext, ImageFormat,
+    ImageOrder, InputFocus, Pixmap, PropMode, VisualClass, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 
 use send_to_claude::image::RgbaImage;
 
-use crate::ui::gfx::{Canvas, Rect};
-use crate::ui::keys::Keymap;
+use crate::ui::gfx::Canvas;
+use crate::ui::gfx::Rect;
+use crate::ui::keys::{KeyState, Keymap};
+
+const XKB_USE_CORE_KBD: u16 = 0x0100;
 
 pub struct X11 {
     pub conn: RustConnection,
@@ -29,6 +33,20 @@ pub struct X11 {
     pub atom_clipboard: Atom,
     pub atom_utf8: Atom,
     pub atom_paste: Atom,
+    pub atom_wm_protocols: Atom,
+    pub atom_wm_delete: Atom,
+    pub atom_wm_hints: Atom,
+    pub atom_wm_name: Atom,
+    pub atom_wm_class: Atom,
+    pub atom_net_wm_name: Atom,
+    pub atom_net_wm_pid: Atom,
+    pub atom_net_wm_state: Atom,
+    pub atom_net_wm_state_fullscreen: Atom,
+    pub atom_net_active_window: Atom,
+    pub atom_net_wm_window_type: Atom,
+    pub atom_net_wm_window_type_normal: Atom,
+    pub atom_motif_wm_hints: Atom,
+    xkb_ok: bool,
 }
 
 pub struct Cursors {
@@ -39,11 +57,13 @@ pub struct Cursors {
 
 pub struct WindowRes {
     pub win: Window,
+    /// Offscreen backing pixmap holding the complete current frame.
+    pub back: Pixmap,
     pub gc: Gcontext,
     pub solid_gc: Gcontext,
-    pub dim_gc: Gcontext,
-    pub dim_pixmap: Pixmap,
     pub width: u16,
+    pub height: u16,
+    pub fullscreen: bool,
 }
 
 /// Split a blit into strips that fit the X11 maximum request size.
@@ -136,6 +156,24 @@ impl X11 {
         let atom_clipboard = intern("CLIPBOARD")?;
         let atom_utf8 = intern("UTF8_STRING")?;
         let atom_paste = intern("S2C_PASTE")?;
+        let atom_wm_protocols = intern("WM_PROTOCOLS")?;
+        let atom_wm_delete = intern("WM_DELETE_WINDOW")?;
+        let atom_wm_hints = intern("WM_HINTS")?;
+        let atom_wm_name = intern("WM_NAME")?;
+        let atom_wm_class = intern("WM_CLASS")?;
+        let atom_net_wm_name = intern("_NET_WM_NAME")?;
+        let atom_net_wm_pid = intern("_NET_WM_PID")?;
+        let atom_net_wm_state = intern("_NET_WM_STATE")?;
+        let atom_net_wm_state_fullscreen = intern("_NET_WM_STATE_FULLSCREEN")?;
+        let atom_net_active_window = intern("_NET_ACTIVE_WINDOW")?;
+        let atom_net_wm_window_type = intern("_NET_WM_WINDOW_TYPE")?;
+        let atom_net_wm_window_type_normal = intern("_NET_WM_WINDOW_TYPE_NORMAL")?;
+        let atom_motif_wm_hints = intern("_MOTIF_WM_HINTS")?;
+
+        let xkb_ok = match xkb::use_extension(&conn, 1, 0) {
+            Ok(cookie) => cookie.reply().map(|r| r.supported).unwrap_or(false),
+            Err(_) => false,
+        };
 
         Ok(Self {
             conn,
@@ -147,6 +185,20 @@ impl X11 {
             atom_clipboard,
             atom_utf8,
             atom_paste,
+            atom_wm_protocols,
+            atom_wm_delete,
+            atom_wm_hints,
+            atom_wm_name,
+            atom_wm_class,
+            atom_net_wm_name,
+            atom_net_wm_pid,
+            atom_net_wm_state,
+            atom_net_wm_state_fullscreen,
+            atom_net_active_window,
+            atom_net_wm_window_type,
+            atom_net_wm_window_type_normal,
+            atom_motif_wm_hints,
+            xkb_ok,
         })
     }
 
@@ -207,6 +259,97 @@ impl X11 {
         }
     }
 
+    fn set_prop8(&self, win: Window, prop: Atom, type_: Atom, data: &[u8]) {
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            win,
+            prop,
+            type_,
+            8,
+            data.len() as u32,
+            data,
+        );
+    }
+
+    fn set_prop32(&self, win: Window, prop: Atom, type_: Atom, vals: &[u32]) {
+        let mut data = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            data.extend_from_slice(&v.to_ne_bytes());
+        }
+        let _ = self.conn.change_property(
+            PropMode::REPLACE,
+            win,
+            prop,
+            type_,
+            32,
+            vals.len() as u32,
+            &data,
+        );
+    }
+
+    fn set_window_properties(&self, win: Window, title: &str, fullscreen: bool) {
+        // WM_CLASS: instance\0class\0.
+        self.set_prop8(
+            win,
+            self.atom_wm_class,
+            AtomEnum::STRING.into(),
+            b"send-to-claude\0SendToClaude\0",
+        );
+        // Legacy WM_NAME (STRING/Latin-1) is kept ASCII; UTF-8 title goes in
+        // _NET_WM_NAME.
+        self.set_prop8(
+            win,
+            self.atom_wm_name,
+            AtomEnum::STRING.into(),
+            b"send-to-claude",
+        );
+        self.set_prop8(win, self.atom_net_wm_name, self.atom_utf8, title.as_bytes());
+        self.set_prop32(
+            win,
+            self.atom_net_wm_pid,
+            AtomEnum::CARDINAL.into(),
+            &[std::process::id()],
+        );
+        // WM_HINTS: InputHint | StateHint, input=True, NormalState.
+        self.set_prop32(
+            win,
+            self.atom_wm_hints,
+            self.atom_wm_hints,
+            &[3, 1, 1, 0, 0, 0, 0, 0, 0],
+        );
+        self.set_prop32(
+            win,
+            self.atom_wm_protocols,
+            AtomEnum::ATOM.into(),
+            &[self.atom_wm_delete],
+        );
+        // _MOTIF_WM_HINTS: MWM_HINTS_DECORATIONS, decorations=0.
+        self.set_prop32(
+            win,
+            self.atom_motif_wm_hints,
+            self.atom_motif_wm_hints,
+            &[2, 0, 0, 0, 0],
+        );
+        self.set_prop32(
+            win,
+            self.atom_net_wm_window_type,
+            AtomEnum::ATOM.into(),
+            &[self.atom_net_wm_window_type_normal],
+        );
+        if fullscreen {
+            self.set_prop32(
+                win,
+                self.atom_net_wm_state,
+                AtomEnum::ATOM.into(),
+                &[self.atom_net_wm_state_fullscreen],
+            );
+        }
+    }
+
+    /// Create a WM-managed top-level window plus an offscreen backing pixmap.
+    /// The window is not mapped yet; render the complete frame into `res.back`,
+    /// then call [`X11::present_and_focus`].
+    #[allow(clippy::too_many_arguments)]
     pub fn create_window(
         &self,
         x: i16,
@@ -215,15 +358,25 @@ impl X11 {
         h: u16,
         mask: EventMask,
         cursor: Cursor,
+        fullscreen: bool,
+        title: &str,
     ) -> Result<WindowRes, String> {
         let win = self
             .conn
             .generate_id()
             .map_err(|e| format!("X11 generate_id failed: {e}"))?;
+        let back = self
+            .conn
+            .generate_id()
+            .map_err(|e| format!("X11 generate_id failed: {e}"))?;
+        self.conn
+            .create_pixmap(self.depth, back, self.root, w, h)
+            .map_err(|e| format!("create backing pixmap failed: {e}"))?;
+
         let mut aux = CreateWindowAux::new()
-            .background_pixel(0x101218)
-            .override_redirect(1)
-            .event_mask(mask);
+            .background_pixmap(back)
+            .event_mask(mask)
+            .border_pixel(0);
         if cursor != 0 {
             aux = aux.cursor(cursor);
         }
@@ -242,6 +395,7 @@ impl X11 {
                 &aux,
             )
             .map_err(|e| format!("create_window failed: {e}"))?;
+        self.set_window_properties(win, title, fullscreen);
 
         let gc = self
             .conn
@@ -250,7 +404,7 @@ impl X11 {
         self.conn
             .create_gc(
                 gc,
-                win,
+                back,
                 &CreateGCAux::new().foreground(0).graphics_exposures(0),
             )
             .map_err(|e| format!("create_gc failed: {e}"))?;
@@ -262,96 +416,64 @@ impl X11 {
         self.conn
             .create_gc(
                 solid_gc,
-                win,
+                back,
                 &CreateGCAux::new().foreground(0).graphics_exposures(0),
             )
             .map_err(|e| format!("create_gc failed: {e}"))?;
 
-        // 8x8 checkerboard stipple for 50% darkening.
-        let dim_pixmap = self
-            .conn
-            .generate_id()
-            .map_err(|e| format!("X11 generate_id failed: {e}"))?;
-        self.conn
-            .create_pixmap(1, dim_pixmap, self.root, 8, 8)
-            .map_err(|e| format!("create_pixmap failed: {e}"))?;
-        let pix_gc = self
-            .conn
-            .generate_id()
-            .map_err(|e| format!("X11 generate_id failed: {e}"))?;
-        self.conn
-            .create_gc(
-                pix_gc,
-                dim_pixmap,
-                &CreateGCAux::new()
-                    .foreground(1)
-                    .background(0)
-                    .graphics_exposures(0),
-            )
-            .map_err(|e| format!("create_gc failed: {e}"))?;
-        // X11 bitmaps pad each scanline to 32 bits (4 bytes for 8 pixels).
-        let mut pattern = [0u8; 32];
-        for (row, chunk) in pattern.chunks_exact_mut(4).enumerate() {
-            chunk[0] = if row % 2 == 0 { 0xaa } else { 0x55 };
-        }
-        self.conn
-            .put_image(
-                ImageFormat::XY_BITMAP,
-                dim_pixmap,
-                pix_gc,
-                8,
-                8,
-                0,
-                0,
-                0,
-                1,
-                &pattern,
-            )
-            .map_err(|e| format!("stipple put_image failed: {e}"))?;
-        let _ = self.conn.free_gc(pix_gc);
-
-        let dim_gc = self
-            .conn
-            .generate_id()
-            .map_err(|e| format!("X11 generate_id failed: {e}"))?;
-        self.conn
-            .create_gc(
-                dim_gc,
-                win,
-                &CreateGCAux::new()
-                    .foreground(0)
-                    .stipple(dim_pixmap)
-                    .fill_style(FillStyle::STIPPLED)
-                    .graphics_exposures(0),
-            )
-            .map_err(|e| format!("create dim gc failed: {e}"))?;
-
         Ok(WindowRes {
             win,
+            back,
             gc,
             solid_gc,
-            dim_gc,
-            dim_pixmap,
             width: w,
+            height: h,
+            fullscreen,
         })
     }
 
-    pub fn map_and_focus(&self, res: &WindowRes) {
+    fn request_active_window(&self, win: Window) {
+        // EWMH _NET_ACTIVE_WINDOW, source indication 2 (pager) and CurrentTime.
+        let ev = ClientMessageEvent::new(32, win, self.atom_net_active_window, [2u32, 0, 0, 0, 0]);
+        let _ = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+    }
+
+    fn send_wm_state(&self, win: Window, state: Atom, action: u32) {
+        // action: 0=remove, 1=add, 2=toggle; source indication 1 (application).
+        let ev = ClientMessageEvent::new(32, win, self.atom_net_wm_state, [action, state, 0, 1, 0]);
+        let _ = self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        );
+    }
+
+    /// Map the window (which already has its complete frame in the backing
+    /// pixmap as its background), copy the backing pixmap to the window and
+    /// ask the window manager to focus/activate it.
+    pub fn present_and_focus(&self, res: &WindowRes) {
         let _ = self.conn.map_window(res.win);
+        if res.fullscreen {
+            self.send_wm_state(res.win, self.atom_net_wm_state_fullscreen, 1);
+        }
         let _ = self
             .conn
-            .set_input_focus(InputFocus::POINTER_ROOT, res.win, 0u32);
-        let _ = self.conn.configure_window(
-            res.win,
-            &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
-        );
+            .copy_area(res.back, res.win, res.gc, 0, 0, 0, 0, res.width, res.height);
+        self.request_active_window(res.win);
+        // Direct SetInputFocus is deferred to MapNotify/focus handlers because
+        // a top-level window is not viewable until the WM maps it.
         let _ = self.conn.flush();
     }
 
     pub fn focus(&self, win: Window) {
-        let _ = self
-            .conn
-            .set_input_focus(InputFocus::POINTER_ROOT, win, 0u32);
+        self.request_active_window(win);
+        let _ = self.conn.set_input_focus(InputFocus::PARENT, win, 0u32);
         let _ = self.conn.flush();
     }
 
@@ -367,18 +489,17 @@ impl X11 {
     pub fn destroy_window(&self, res: WindowRes) {
         let _ = self.conn.free_gc(res.gc);
         let _ = self.conn.free_gc(res.solid_gc);
-        let _ = self.conn.free_gc(res.dim_gc);
-        let _ = self.conn.free_pixmap(res.dim_pixmap);
+        let _ = self.conn.free_pixmap(res.back);
         let _ = self.conn.destroy_window(res.win);
         let _ = self.conn.flush();
     }
 
-    /// Blit a rectangular region of an RGBA image to `win` at `(dst_x, dst_y)`,
+    /// Blit a rectangular region of an RGBA image to a drawable at `(dst_x, dst_y)`,
     /// splitting into strips that respect the server's maximum request size.
     #[allow(clippy::too_many_arguments)]
     pub fn blit_rgba_region(
         &self,
-        win: Window,
+        drawable: u32,
         gc: Gcontext,
         img: &RgbaImage,
         src_x: u32,
@@ -441,7 +562,7 @@ impl X11 {
             self.conn
                 .put_image(
                     ImageFormat::Z_PIXMAP,
-                    win,
+                    drawable,
                     gc,
                     region_w as u16,
                     rows as u16,
@@ -454,10 +575,10 @@ impl X11 {
                 .map_err(|e| format!("put_image failed: {e}"))?;
             y += rows;
         }
-        let _ = self.conn.flush();
         Ok(())
     }
 
+    /// Upload the full canvas into the hidden backing pixmap.
     pub fn blit_canvas(
         &self,
         res: &WindowRes,
@@ -471,7 +592,7 @@ impl X11 {
             pixels: canvas.pixels.clone(),
         };
         self.blit_rgba_region(
-            res.win,
+            res.back,
             res.gc,
             &img,
             0,
@@ -489,7 +610,7 @@ impl X11 {
             .conn
             .change_gc(res.solid_gc, &ChangeGCAux::new().foreground(pixel));
         let _ = self.conn.poly_fill_rectangle(
-            res.win,
+            res.back,
             res.solid_gc,
             &[xproto::Rectangle {
                 x: rect.x as i16,
@@ -500,17 +621,31 @@ impl X11 {
         );
     }
 
-    pub fn dim_rect(&self, res: &WindowRes, rect: Rect) {
-        let _ = self.conn.poly_fill_rectangle(
+    /// Copy a rectangle from the backing pixmap to the visible window.
+    pub fn copy_back_to_window(&self, res: &WindowRes, rect: Rect) {
+        let x0 = rect.x.max(0);
+        let y0 = rect.y.max(0);
+        let x1 = (rect.x + rect.w).min(res.width as i32);
+        let y1 = (rect.y + rect.h).min(res.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let _ = self.conn.copy_area(
+            res.back,
             res.win,
-            res.dim_gc,
-            &[xproto::Rectangle {
-                x: rect.x as i16,
-                y: rect.y as i16,
-                width: rect.w.max(0) as u16,
-                height: rect.h.max(0) as u16,
-            }],
+            res.gc,
+            x0 as i16,
+            y0 as i16,
+            x0 as i16,
+            y0 as i16,
+            (x1 - x0) as u16,
+            (y1 - y0) as u16,
         );
+    }
+
+    pub fn present_full(&self, res: &WindowRes) {
+        self.copy_back_to_window(res, Rect::new(0, 0, res.width as i32, res.height as i32));
+        let _ = self.conn.flush();
     }
 
     pub fn flush(&self) {
@@ -533,6 +668,27 @@ impl X11 {
             reply.keysyms_per_keycode as usize,
             &reply.keysyms,
         ))
+    }
+
+    /// Active keyboard state (modifiers + effective layout group) via XKB.
+    /// Falls back to an empty state if XKB is unavailable.
+    pub fn key_state(&self) -> KeyState {
+        if !self.xkb_ok {
+            return KeyState::default();
+        }
+        let Ok(cookie) = xkb::get_state(&self.conn, XKB_USE_CORE_KBD) else {
+            return KeyState::default();
+        };
+        let Ok(reply) = cookie.reply() else {
+            return KeyState::default();
+        };
+        let mods = u16::from(reply.mods) as u8;
+        KeyState {
+            shift: (mods & 1) != 0,
+            caps: (mods & 2) != 0,
+            ctrl: (mods & 4) != 0,
+            group: u8::from(reply.group) as usize,
+        }
     }
 
     /// Ask the CLIPBOARD owner for UTF-8 text (short timeout).

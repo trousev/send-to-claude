@@ -37,7 +37,7 @@ pub fn run(opts: UiOptions) -> Result<i32, String> {
     let x11 = X11::connect()?;
     let cursors = x11.create_cursors();
 
-    let cropped = match opts.select {
+    let (cropped, backdrop) = match opts.select {
         Some((x, y, w, h)) => {
             let c = crop_rect(&source, x, y, w, h);
             if c.width == 0 || c.height == 0 {
@@ -46,15 +46,15 @@ pub fn run(opts: UiOptions) -> Result<i32, String> {
                     source.width, source.height
                 ));
             }
-            c
+            (c, None)
         }
         None => match selection::run_overlay(&x11, &source, &fonts, &cursors)? {
-            selection::SelectionOutcome::Selected(c) => c,
-            selection::SelectionOutcome::Cancelled => return Ok(0),
+            (selection::SelectionOutcome::Selected(c), backdrop) => (c, backdrop),
+            (selection::SelectionOutcome::Cancelled, _) => return Ok(0),
         },
     };
 
-    match form::run_form(&x11, &fonts, cropped, &opts.config, &cursors)? {
+    match form::run_form(&x11, &fonts, cropped, &opts.config, &cursors, backdrop)? {
         form::FormOutcome::Launched => Ok(0),
         form::FormOutcome::Cancelled => Ok(0),
     }
