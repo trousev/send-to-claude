@@ -173,6 +173,47 @@ external orchestrator or the user launch template.
       document checksum verification and policy.
     - UI/settings sync for update checks deferred to phase U2.
 
+11. **Phase U2: auto-update UI + background startup updater — DONE**
+    - Settings modal tab «Обновления» alongside Агенты / Проекты / DeepInfra
+      (space left for future «Горячая клавиша» tab): current version, last
+      check age, three policy cards saved immediately (`auto` / `notify` /
+      `off`), phase status card (idle, checking, available, downloading with
+      progress bar/bytes/percent, verifying, installed-restart, up-to-date,
+      cancelled, red wrapped error), installability note for non-AppImage /
+      read-only image, and buttons «Проверить сейчас» (shows «Проверяю…»),
+      «Скачать и установить» / «Установить», «Отменить», «Не напоминать».
+    - Background updater (`ui/updater.rs`): detached worker threads only
+      publish phase/progress/persist fields into `Arc<Mutex<Shared>>`; UI
+      thread owns `Config`, drains results, normalizes update state and saves
+      atomically (never clobbering unsaved profile drafts). Per-operation
+      cancel flag kills download `curl`; stale workers cannot publish after
+      cancel/restart. Event loop polls at 20 ms only while updater work/startup
+      grace/result is pending, otherwise blocks in `wait_for_event`; progress
+      redraws are throttled (~100 ms) and only when the Обновления tab is open;
+      main form notice redraws only on persisted changes.
+    - Startup: cleanup of stale `.old`/zero `.update` when AppImage detected;
+      delayed (~2.5 s) non-blocking check after form opens; due schedule 24 h
+      after success, 6 h after error (manual check always runs; `off` skips
+      background check). `auto` downloads+verifies+installs when image is
+      writable (silent otherwise, notifies); `notify` only checks. Config
+      persists `last_update_check`, `available_version`,
+      `installed_update_version` via UI thread; errors are transient. Startup
+      `Installed::detect()` + writability drives the AppImage-only note.
+    - Main form: tiny version label in header; footer notice for installed
+      restart (`Обновление X установлено — перезапустите приложение`) and
+      available update (`Доступно обновление X — Настройки → Обновления`),
+      dismissed version hidden, form errors/status take priority.
+    - Unit tests for due scheduling, progress percent/byte format, last-check
+      age, status texts/phases, notice priority/dismiss/off, canceled vs
+      semantic transitions, persist merge, config normalization; real-display
+      X11 tests with fake `curl` (Notify available no replace, Auto background
+      install + config preserved + responsiveness, manual download/install,
+      slow download progress + cancel cleanup, checksum/404 errors, Off skips
+      check, non-AppImage note/no install, policy clicks save immediately,
+      dismiss, unsaved editor preserved across background save, real `curl`
+      404 graceful error); screenshots `/tmp/s2c-u2-*.png`; README/PLAN updated;
+      release binary size reported.
+
 ## UX flow (phase B2 implemented)
 
 1. Global hotkey launches `send-to-claude`.
@@ -184,8 +225,11 @@ external orchestrator or the user launch template.
    **Проект** (dropdown profile), **Промпт** (multiline, auto-focused). Last
    used agent/project are preselected; selection changes persist immediately.
    Profiles are created/edited in the Settings modal (tabs Агенты, Проекты,
-   DeepInfra; Ctrl+, or «Настройки» button; Esc/Готово; dirty-region typing,
-   auto-apply valid dirty on Done/Esc/tab/selection change, inline validation).
+   DeepInfra, Обновления; Ctrl+, or «Настройки» button; Esc/Готово;
+   dirty-region typing, auto-apply valid dirty on Done/Esc/tab/selection
+   change, inline validation). The Обновления tab manages update policy,
+   manual check, background download/install/cancel and dismiss; with `auto`
+   a delayed background check/install starts after the form opens.
 6. "Start" (`Ctrl+Enter` or button):
    - validate selected agent and project (folder exists and is a directory);
      prompt may be empty;
@@ -248,9 +292,12 @@ may appear the first time).
 - `ui/selection.rs` — fullscreen overlay state machine, dim/bright redraws,
   coordinate mapping, hint.
 - `ui/form.rs` — three-choice main form, settings modal (agents/projects/
-  DeepInfra), dropdowns, directory picker above settings, per-field dirty
-  redraw, generalized text editing/clipboard in all fields, AI metadata start
-  flow and launch integration.
+  DeepInfra/Обновления), dropdowns, directory picker above settings, per-field
+  dirty redraw, generalized text editing/clipboard in all fields, AI metadata
+  start flow and launch integration, main-form update notice.
+- `ui/updater.rs` — U2 background updater controller: shared phase/progress,
+  delayed startup scheduling (24 h / 6 h error retry), manual check/install,
+  cancel token, UI-thread persist polling, status/main-notice formatting.
 
 ## Placeholders
 
@@ -431,3 +478,11 @@ matching `SEND_TO_CLAUDE_*` env vars).
   directory picker, profile CRUD persistence, relaunch preselection, live
   DeepInfra metadata + harmless agent output, fake-key/no-key error paths,
   legacy migration smoke).
+- GUI phase U2: real-display tests with fake `curl` script and fixture
+  AppImage (`$APPIMAGE` temp path) covering Notify available/no-replace, Auto
+  background install and config preservation, manual check/install, slow
+  download progress + cancel cleanup, checksum/404 errors, Off skipping
+  startup check, non-AppImage disabled install note, immediate policy save,
+  dismiss, unsaved profile edit preserved while background updater saves, and
+  real `curl` missing SHA256SUMS 404 graceful error; screenshots in
+  `/tmp/s2c-u2-*.png`.

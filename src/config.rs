@@ -407,6 +407,37 @@ impl Config {
         self.last_update_check = unix_seconds;
     }
 
+    /// Drop update-state versions that are no longer relevant for the running
+    /// build: an available/dismissed/installed version at or below the current
+    /// version, and an available version no newer than an already installed
+    /// pending update. Called by the UI on load and before saving updater
+    /// results.
+    pub fn normalize_update_state(&mut self) {
+        let Some(current) = crate::update::Version::current() else {
+            return;
+        };
+        let stale = |text: &str| {
+            crate::update::Version::parse(text).is_some_and(|version| version <= current)
+        };
+        if stale(&self.available_version) {
+            self.available_version.clear();
+        }
+        if stale(&self.installed_update_version) {
+            self.installed_update_version.clear();
+        }
+        if stale(&self.dismissed_version) {
+            self.dismissed_version.clear();
+        }
+        if let (Some(available), Some(installed)) = (
+            crate::update::Version::parse(&self.available_version),
+            crate::update::Version::parse(&self.installed_update_version),
+        ) {
+            if installed >= available {
+                self.available_version.clear();
+            }
+        }
+    }
+
     /// Find the project name whose folder matches `folder`.
     pub fn find_project_by_folder(&self, folder: &str) -> Option<&str> {
         let target = normalize_folder(folder);
@@ -1325,6 +1356,40 @@ A = $folder $prompt
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path), c);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_update_state_clears_stale_and_keeps_newer() {
+        let cur = crate::update::Version::current().unwrap();
+        let newer = crate::update::Version {
+            major: cur.major,
+            minor: cur.minor,
+            patch: cur.patch + 1,
+        };
+        let mut c = Config {
+            available_version: cur.to_string(),
+            installed_update_version: cur.to_string(),
+            dismissed_version: cur.to_string(),
+            ..Default::default()
+        };
+        c.normalize_update_state();
+        assert!(c.available_version.is_empty());
+        assert!(c.installed_update_version.is_empty());
+        assert!(c.dismissed_version.is_empty());
+
+        c.available_version = newer.to_string();
+        c.installed_update_version = newer.to_string();
+        c.dismissed_version = newer.to_string();
+        c.normalize_update_state();
+        assert_eq!(c.installed_update_version, newer.to_string());
+        assert_eq!(c.dismissed_version, newer.to_string());
+        // An installed pending update supersedes the available notice.
+        assert!(c.available_version.is_empty());
+
+        c.available_version = newer.to_string();
+        c.installed_update_version.clear();
+        c.normalize_update_state();
+        assert_eq!(c.available_version, newer.to_string());
     }
 
     #[test]

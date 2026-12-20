@@ -22,6 +22,9 @@ use send_to_claude::config::{
 use send_to_claude::image::{encode_png_bytes, save_shot, scale_bilinear, RgbaImage};
 use send_to_claude::paths;
 use send_to_claude::template::{expand_template, launch, render_prompt, LaunchContext};
+use send_to_claude::update::{Installed, UpdatePolicy};
+
+use crate::ui::updater::{self, Phase, StatusTone, Updater, UpdaterView};
 
 use crate::ui::gfx::{rgb, Canvas, Color, Fonts, Rect};
 use crate::ui::keys::{
@@ -61,6 +64,7 @@ enum SettingsTab {
     Agents,
     Projects,
     Api,
+    Updates,
 }
 
 impl SettingsTab {
@@ -69,6 +73,7 @@ impl SettingsTab {
             SettingsTab::Agents => "Агенты",
             SettingsTab::Projects => "Проекты",
             SettingsTab::Api => "DeepInfra",
+            SettingsTab::Updates => "Обновления",
         }
     }
 }
@@ -121,6 +126,11 @@ enum Hover {
     ProjectDelete,
     ProjectBrowse,
     ApiSave,
+    Policy(UpdatePolicy),
+    UpdatesCheck,
+    UpdatesInstall,
+    UpdatesCancel,
+    UpdatesDismiss,
     SettingsDone,
     DropdownRow(usize),
     DirRow(usize),
@@ -155,6 +165,7 @@ struct Layout {
     tab_agents: Rect,
     tab_projects: Rect,
     tab_api: Rect,
+    tab_updates: Rect,
     settings_done_btn: Rect,
     settings_status_rect: Rect,
     list_card: Rect,
@@ -173,6 +184,17 @@ struct Layout {
     project_hint_rect: Rect,
     api_key_input: Rect,
     api_hint_rect: Rect,
+    // Updates tab.
+    updates_card: Rect,
+    updates_policy_auto: Rect,
+    updates_policy_notify: Rect,
+    updates_policy_off: Rect,
+    updates_status_rect: Rect,
+    updates_progress_rect: Rect,
+    updates_check_btn: Rect,
+    updates_install_btn: Rect,
+    updates_cancel_btn: Rect,
+    updates_dismiss_btn: Rect,
     // Directory picker geometry.
     dir_panel: Rect,
     dir_list: Rect,
@@ -210,6 +232,7 @@ impl Layout {
             tab_agents: r(88.0, 86.0, 160.0, 42.0),
             tab_projects: r(258.0, 86.0, 160.0, 42.0),
             tab_api: r(428.0, 86.0, 180.0, 42.0),
+            tab_updates: r(618.0, 86.0, 190.0, 42.0),
             settings_done_btn: r(1404.0, 788.0, 108.0, 48.0),
             settings_status_rect: r(88.0, 780.0, 1296.0, 58.0),
             list_card: r(88.0, 148.0, 340.0, 616.0),
@@ -228,6 +251,16 @@ impl Layout {
             project_hint_rect: r(474.0, 410.0, 1012.0, 90.0),
             api_key_input: r(474.0, 202.0, 1012.0, 44.0),
             api_hint_rect: r(474.0, 266.0, 1012.0, 260.0),
+            updates_card: r(88.0, 148.0, 1424.0, 616.0),
+            updates_policy_auto: r(120.0, 312.0, 442.0, 88.0),
+            updates_policy_notify: r(578.0, 312.0, 442.0, 88.0),
+            updates_policy_off: r(1036.0, 312.0, 442.0, 88.0),
+            updates_status_rect: r(120.0, 424.0, 1360.0, 176.0),
+            updates_progress_rect: r(144.0, 556.0, 1312.0, 12.0),
+            updates_check_btn: r(120.0, 692.0, 240.0, 44.0),
+            updates_install_btn: r(376.0, 692.0, 292.0, 44.0),
+            updates_cancel_btn: r(684.0, 692.0, 160.0, 44.0),
+            updates_dismiss_btn: r(860.0, 692.0, 240.0, 44.0),
             dir_panel: r(300.0, 56.0, 1000.0, 788.0),
             dir_list: r(324.0, 132.0, 952.0, 630.0),
             dir_select_btn: r(1036.0, 772.0, 220.0, 48.0),
@@ -270,6 +303,7 @@ impl Layout {
             SettingsTab::Agents => self.tab_agents,
             SettingsTab::Projects => self.tab_projects,
             SettingsTab::Api => self.tab_api,
+            SettingsTab::Updates => self.tab_updates,
         }
     }
 }
@@ -294,15 +328,22 @@ fn settings_field_order(tab: SettingsTab) -> &'static [SettingsField] {
             SettingsField::ProjectTitle,
         ],
         SettingsTab::Api => &[SettingsField::ApiKey],
+        SettingsTab::Updates => &[],
     }
 }
 
 fn first_settings_field(tab: SettingsTab) -> SettingsField {
-    settings_field_order(tab)[0]
+    match tab {
+        SettingsTab::Updates => SettingsField::ApiKey,
+        _ => settings_field_order(tab)[0],
+    }
 }
 
 fn cycle_settings_focus(tab: SettingsTab, cur: SettingsField, forward: bool) -> SettingsField {
     let order = settings_field_order(tab);
+    if order.is_empty() {
+        return cur;
+    }
     let Some(idx) = order.iter().position(|&f| f == cur) else {
         return first_settings_field(tab);
     };
@@ -612,6 +653,7 @@ fn editor_dirty(s: &SettingsState, config: &Config) -> bool {
         SettingsTab::Agents => agent_draft_dirty(s, config),
         SettingsTab::Projects => project_draft_dirty(s, config),
         SettingsTab::Api => api_draft_dirty(s, config),
+        SettingsTab::Updates => false,
     }
 }
 
@@ -768,6 +810,7 @@ fn commit_active(
         SettingsTab::Agents => commit_agent(s, config, cfg_path),
         SettingsTab::Projects => commit_project(s, config, cfg_path),
         SettingsTab::Api => commit_api(s, config, cfg_path),
+        SettingsTab::Updates => Ok(false),
     }
 }
 
@@ -876,7 +919,11 @@ impl FormState {
             return None;
         }
         if let Some(s) = &self.settings {
-            Some(TextFieldId::Settings(s.focus))
+            if s.tab == SettingsTab::Updates {
+                None
+            } else {
+                Some(TextFieldId::Settings(s.focus))
+            }
         } else if self.dropdown.is_none() {
             Some(TextFieldId::Prompt)
         } else {
@@ -1010,6 +1057,7 @@ struct View<'a> {
     dims_text: String,
     scale: f32,
     prompt_cache: RefCell<PromptCache>,
+    updater: RefCell<UpdaterView>,
 }
 
 impl View<'_> {
@@ -1706,6 +1754,341 @@ fn draw_hint_lines(
     }
 }
 
+fn draw_updates(
+    canvas: &mut Canvas,
+    view: &View,
+    state: &FormState,
+    config: &Config,
+    _settings: &SettingsState,
+) {
+    let s = view.scale;
+    let fonts = view.fonts;
+    let l = &view.layout;
+    let uv = view.updater.borrow();
+    let can_install = uv.installed_path.is_some() && uv.install_writable;
+
+    draw_card(
+        canvas,
+        l.updates_card,
+        (12.0 * s) as i32,
+        FIELD_BORDER,
+        EDITOR_BG,
+        1,
+    );
+
+    let x = l.updates_card.x + (32.0 * s) as i32;
+    draw_label(
+        canvas,
+        fonts,
+        "Обновления",
+        x,
+        l.updates_card.y + (42.0 * s) as i32,
+        20.0 * s,
+        TEXT,
+    );
+    draw_label(
+        canvas,
+        fonts,
+        &format!("Текущая версия: {}", updater::current_label()),
+        x,
+        l.updates_card.y + (78.0 * s) as i32,
+        15.0 * s,
+        TEXT,
+    );
+    let now = send_to_claude::timeutil::unix_seconds();
+    draw_label(
+        canvas,
+        fonts,
+        &format!(
+            "Последняя проверка: {}",
+            updater::format_last_check(now, config.last_update_check)
+        ),
+        x,
+        l.updates_card.y + (102.0 * s) as i32,
+        13.0 * s,
+        MUTED,
+    );
+    draw_label(
+        canvas,
+        fonts,
+        "Политика обновлений",
+        x,
+        l.updates_card.y + (144.0 * s) as i32,
+        13.0 * s,
+        MUTED,
+    );
+
+    for (policy, rect) in [
+        (UpdatePolicy::Auto, l.updates_policy_auto),
+        (UpdatePolicy::Notify, l.updates_policy_notify),
+        (UpdatePolicy::Off, l.updates_policy_off),
+    ] {
+        let active = config.update_policy == policy;
+        let hovered = state.hover == Hover::Policy(policy);
+        let (border, fill) = if active {
+            (ACCENT, TAB_ACTIVE)
+        } else if hovered {
+            (rgb(0x3d4764), BUTTON_HOVER)
+        } else {
+            (FIELD_BORDER, BUTTON)
+        };
+        draw_card(
+            canvas,
+            rect,
+            (10.0 * s) as i32,
+            border,
+            fill,
+            if active { (2.0 * s).max(2.0) as i32 } else { 1 },
+        );
+        let tx = rect.x + (18.0 * s) as i32;
+        let title = updater::policy_title(policy);
+        let title_color = if active { rgb(0xffffff) } else { TEXT };
+        fonts.draw_text(
+            canvas,
+            title,
+            tx as f32,
+            rect.y as f32 + 30.0 * s,
+            15.0 * s,
+            title_color,
+            true,
+            Some(rect),
+        );
+        let desc = updater::policy_description(policy);
+        let desc_shown = fit_with_ellipsis(
+            fonts,
+            desc,
+            12.5 * s,
+            (rect.w - (36.0 * s) as i32).max(1) as f32,
+        );
+        fonts.draw_text(
+            canvas,
+            &desc_shown,
+            tx as f32,
+            rect.y as f32 + 54.0 * s,
+            12.5 * s,
+            if active { rgb(0xd9e2ff) } else { MUTED },
+            false,
+            Some(rect),
+        );
+        if active {
+            fonts.draw_text(
+                canvas,
+                "✓",
+                (rect.x + rect.w) as f32 - (28.0 * s),
+                rect.y as f32 + 30.0 * s,
+                16.0 * s,
+                ACCENT_HOVER,
+                true,
+                Some(rect),
+            );
+        }
+        if policy == UpdatePolicy::Auto && !can_install {
+            fonts.draw_text(
+                canvas,
+                "только AppImage",
+                tx as f32,
+                rect.y as f32 + 74.0 * s,
+                11.0 * s,
+                WARN,
+                false,
+                Some(rect),
+            );
+        }
+    }
+
+    let status = updater::status_text(&uv.phase, config, can_install, now);
+    draw_card(
+        canvas,
+        l.updates_status_rect,
+        (10.0 * s) as i32,
+        FIELD_BORDER,
+        FIELD,
+        1,
+    );
+    let sx = l.updates_status_rect.x + (24.0 * s) as i32;
+    let sy = l.updates_status_rect.y;
+    let headline_color = match status.tone {
+        StatusTone::Error => ERROR,
+        StatusTone::Warn => WARN,
+        StatusTone::Info => INFO,
+        StatusTone::Normal => TEXT,
+    };
+    let detail_color = match status.tone {
+        StatusTone::Error => ERROR,
+        _ => MUTED,
+    };
+    let headline = fit_with_ellipsis(
+        fonts,
+        &status.headline,
+        16.0 * s,
+        (l.updates_status_rect.w - (48.0 * s) as i32).max(1) as f32,
+    );
+    fonts.draw_text(
+        canvas,
+        &headline,
+        sx as f32,
+        sy as f32 + 34.0 * s,
+        16.0 * s,
+        headline_color,
+        true,
+        Some(l.updates_status_rect),
+    );
+    let detail_rect = Rect::new(
+        sx,
+        sy + (46.0 * s) as i32,
+        l.updates_status_rect.w - (48.0 * s) as i32,
+        (96.0 * s) as i32,
+    );
+    let detail_lines = status_lines(fonts, &status.detail, 13.5 * s, detail_rect.w as f32, 3);
+    for (i, line) in detail_lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        fonts.draw_text(
+            canvas,
+            line,
+            detail_rect.x as f32,
+            detail_rect.y as f32 + (17.0 + i as f32 * 20.0) * s,
+            13.5 * s,
+            detail_color,
+            false,
+            Some(detail_rect),
+        );
+    }
+    if let Some((received, total)) = status.progress {
+        let track = l.updates_progress_rect;
+        canvas.fill_rounded_rect(track, (6.0 * s) as i32, rgb(0x22283a));
+        if let Some(percent) = updater::progress_percent(received, total) {
+            let fill_w = ((track.w as f64) * percent as f64 / 100.0).round() as i32;
+            if fill_w > 0 {
+                canvas.fill_rounded_rect(
+                    Rect::new(track.x, track.y, fill_w.max(4), track.h),
+                    (6.0 * s) as i32,
+                    ACCENT,
+                );
+            }
+        }
+    }
+
+    let note = if !can_install {
+        if uv.installed_path.is_some() {
+            "Автоустановка недоступна: установленный образ защищён от записи."
+        } else {
+            "Автоустановка доступна только при запуске из AppImage."
+        }
+    } else {
+        "Обновление заменит текущий AppImage; новая версия вступит в силу после перезапуска."
+    };
+    fonts.draw_text(
+        canvas,
+        note,
+        x as f32,
+        l.updates_card.y as f32 + 486.0 * s,
+        13.0 * s,
+        MUTED,
+        false,
+        Some(l.updates_card),
+    );
+    if can_install {
+        if let Some(path) = &uv.installed_path {
+            let shown = fit_with_ellipsis(
+                fonts,
+                &format!("Установленный образ: {}", path.display()),
+                12.5 * s,
+                (l.updates_card.w - (64.0 * s) as i32).max(1) as f32,
+            );
+            fonts.draw_text(
+                canvas,
+                &shown,
+                x as f32,
+                l.updates_card.y as f32 + 510.0 * s,
+                12.5 * s,
+                PLACEHOLDER,
+                false,
+                Some(l.updates_card),
+            );
+        }
+    }
+    fonts.draw_text(
+        canvas,
+        "Фоновая проверка при запуске: не чаще раза в 24 ч; после ошибки — повтор через 6 ч.",
+        x as f32,
+        l.updates_card.y as f32 + 534.0 * s,
+        12.5 * s,
+        PLACEHOLDER,
+        false,
+        Some(l.updates_card),
+    );
+
+    let busy = uv.phase.is_busy();
+    if busy || matches!(uv.phase, Phase::Checking) {
+        draw_button_disabled(canvas, fonts, l.updates_check_btn, "Проверяю…", s);
+    } else {
+        draw_button(
+            canvas,
+            fonts,
+            l.updates_check_btn,
+            "Проверить сейчас",
+            state.hover == Hover::UpdatesCheck,
+            false,
+            s,
+        );
+    }
+    let available_version = match &uv.phase {
+        Phase::Available { version } => Some(version.clone()),
+        _ => None,
+    };
+    let installable = updater::available_to_install(config).is_some();
+    let install_enabled = installable && can_install && !busy;
+    let install_label = if matches!(uv.phase, Phase::Available { .. }) {
+        "Скачать и установить"
+    } else {
+        "Установить"
+    };
+    if install_enabled {
+        draw_button(
+            canvas,
+            fonts,
+            l.updates_install_btn,
+            install_label,
+            state.hover == Hover::UpdatesInstall,
+            true,
+            s,
+        );
+    } else {
+        draw_button_disabled(canvas, fonts, l.updates_install_btn, install_label, s);
+    }
+    if busy {
+        draw_button(
+            canvas,
+            fonts,
+            l.updates_cancel_btn,
+            "Отменить",
+            state.hover == Hover::UpdatesCancel,
+            false,
+            s,
+        );
+    } else {
+        draw_button_disabled(canvas, fonts, l.updates_cancel_btn, "Отменить", s);
+    }
+    let can_dismiss = available_version
+        .as_deref()
+        .is_some_and(|v| config.dismissed_version.trim() != v);
+    if can_dismiss {
+        draw_button(
+            canvas,
+            fonts,
+            l.updates_dismiss_btn,
+            "Не напоминать",
+            state.hover == Hover::UpdatesDismiss,
+            false,
+            s,
+        );
+    } else {
+        draw_button_disabled(canvas, fonts, l.updates_dismiss_btn, "Не напоминать", s);
+    }
+}
+
 fn draw_settings(
     canvas: &mut Canvas,
     view: &View,
@@ -1751,7 +2134,12 @@ fn draw_settings(
     );
 
     // Tabs.
-    for tab in [SettingsTab::Agents, SettingsTab::Projects, SettingsTab::Api] {
+    for tab in [
+        SettingsTab::Agents,
+        SettingsTab::Projects,
+        SettingsTab::Api,
+        SettingsTab::Updates,
+    ] {
         let rect = l.tab_rect(tab);
         let active = settings.tab == tab;
         let hovered = state.hover == Hover::Tab(tab);
@@ -1777,7 +2165,7 @@ fn draw_settings(
         Rect::new(
             l.tab_agents.x,
             l.tab_agents.y + l.tab_agents.h + (8.0 * s) as i32,
-            (l.tab_api.x + l.tab_api.w - l.tab_agents.x).max(1),
+            (l.tab_updates.x + l.tab_updates.w - l.tab_agents.x).max(1),
             (1.0 * s).max(1.0) as i32,
         ),
         CARD_BORDER,
@@ -2095,6 +2483,9 @@ fn draw_settings(
                 true,
                 s,
             );
+        }
+        SettingsTab::Updates => {
+            draw_updates(canvas, view, state, config, settings);
         }
     }
 
@@ -2614,6 +3005,19 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
         true,
         None,
     );
+    let title_w = fonts.measure("send-to-claude", 22.0 * s, true);
+    if let Some(version) = send_to_claude::update::Version::current() {
+        fonts.draw_text(
+            canvas,
+            &format!("v{version}"),
+            28.0 * s + title_w + 10.0 * s,
+            43.0 * s,
+            12.5 * s,
+            PLACEHOLDER,
+            false,
+            None,
+        );
+    }
     let header_hint = "Esc — отмена  ·  Ctrl+, — настройки  ·  Ctrl+Enter — начать";
     let hw = fonts.measure(header_hint, 14.0 * s, false);
     fonts.draw_text(
@@ -2704,9 +3108,15 @@ fn draw_form(canvas: &mut Canvas, view: &View, state: &FormState, config: &Confi
     draw_main_field(canvas, view, state, config);
 
     // Status / error area: three lines (with descenders), clipped with ellipsis.
-    if let Some((msg, is_error)) = &state.message {
+    // Explicit form errors always win over the non-intrusive update notice.
+    let notice = updater::main_notice(config);
+    let (msg, color) = match &state.message {
+        Some((msg, true)) => (Some(msg.as_str()), ERROR),
+        Some((msg, false)) => (Some(msg.as_str()), INFO),
+        None => (notice.as_deref(), INFO),
+    };
+    if let Some(msg) = msg {
         let lines = status_lines(fonts, msg, 14.5 * s, l.status_rect.w as f32, 3);
-        let color = if *is_error { ERROR } else { INFO };
         for (i, text) in lines.iter().enumerate() {
             if text.is_empty() {
                 continue;
@@ -2803,7 +3213,12 @@ fn settings_hover_at(view: &View, state: &FormState, config: &Config, mx: i32, m
     };
     let xf = mx as f32;
     let yf = my as f32;
-    for tab in [SettingsTab::Agents, SettingsTab::Projects, SettingsTab::Api] {
+    for tab in [
+        SettingsTab::Agents,
+        SettingsTab::Projects,
+        SettingsTab::Api,
+        SettingsTab::Updates,
+    ] {
         if l.tab_rect(tab).contains(xf, yf) {
             return Hover::Tab(tab);
         }
@@ -2887,6 +3302,29 @@ fn settings_hover_at(view: &View, state: &FormState, config: &Config, mx: i32, m
             }
             if l.api_key_input.contains(xf, yf) {
                 return Hover::SettingsField(SettingsField::ApiKey);
+            }
+        }
+        SettingsTab::Updates => {
+            for (policy, rect) in [
+                (UpdatePolicy::Auto, l.updates_policy_auto),
+                (UpdatePolicy::Notify, l.updates_policy_notify),
+                (UpdatePolicy::Off, l.updates_policy_off),
+            ] {
+                if rect.contains(xf, yf) {
+                    return Hover::Policy(policy);
+                }
+            }
+            if l.updates_check_btn.contains(xf, yf) {
+                return Hover::UpdatesCheck;
+            }
+            if l.updates_install_btn.contains(xf, yf) {
+                return Hover::UpdatesInstall;
+            }
+            if l.updates_cancel_btn.contains(xf, yf) {
+                return Hover::UpdatesCancel;
+            }
+            if l.updates_dismiss_btn.contains(xf, yf) {
+                return Hover::UpdatesDismiss;
             }
         }
     }
@@ -3733,16 +4171,8 @@ pub fn run_form(
         let ph = ((ch * ratio).round() as u32).clamp(1, max_h);
         scale_bilinear(&cropped, pw, ph)
     };
-    let view = View {
-        fonts,
-        layout,
-        preview,
-        dims_text: format!("{} × {} px", cropped.width, cropped.height),
-        scale,
-        prompt_cache: RefCell::new(PromptCache::new()),
-    };
-
     let mut config = Config::load(cfg_path);
+    config.normalize_update_state();
     // Canonicalize last selections in memory (invalid stored names fall back
     // to the first available profile).
     if let Some(agent) = config.selected_agent() {
@@ -3755,6 +4185,28 @@ pub fn run_form(
             config.last_project = project.name.clone();
         }
     }
+
+    // Auto-update starts only after the screenshot/selection phase, when the
+    // form is already open. Startup cleanup is best-effort and non-blocking.
+    let installed = Installed::detect();
+    let install_writable = if let Some(image) = &installed {
+        send_to_claude::update::cleanup_stale(image.path());
+        image.writable().is_ok()
+    } else {
+        false
+    };
+    let mut updater = Updater::new(&config, installed.clone(), install_writable);
+    updater.start_startup(&config, installed.clone());
+
+    let view = View {
+        fonts,
+        layout,
+        preview,
+        dims_text: format!("{} × {} px", cropped.width, cropped.height),
+        scale,
+        prompt_cache: RefCell::new(PromptCache::new()),
+        updater: RefCell::new(updater.view()),
+    };
 
     let mut state = FormState {
         prompt: TextEdit::new(""),
@@ -3806,23 +4258,35 @@ pub fn run_form(
     let mut drag_moved = false;
     let outcome = 'main: loop {
         let first = if let Some(e) = pending.pop_front() {
-            e
-        } else {
-            match x11.conn.wait_for_event() {
+            Some(e)
+        } else if updater.needs_poll() {
+            match x11.conn.poll_for_event() {
                 Ok(e) => e,
                 Err(e) => {
                     x11.destroy_window(res);
                     return Err(format!("X11 event error: {e}"));
                 }
             }
+        } else {
+            match x11.conn.wait_for_event() {
+                Ok(e) => Some(e),
+                Err(e) => {
+                    x11.destroy_window(res);
+                    return Err(format!("X11 event error: {e}"));
+                }
+            }
         };
-        let mut batch = vec![first];
+        let mut batch = Vec::new();
+        if let Some(first) = first {
+            batch.push(first);
+        }
         while let Some(e) = pending.pop_front() {
             batch.push(e);
         }
         while let Ok(Some(e)) = x11.conn.poll_for_event() {
             batch.push(e);
         }
+        let polled_without_events = batch.is_empty();
         let events = coalesce_consecutive(batch, |ev| matches!(ev, Event::MotionNotify(_)));
         let batch_len = events.len();
         let mut redraw_spec = RedrawSpec::default();
@@ -3906,6 +4370,13 @@ pub fn run_form(
                         if settings_shortcut || matches!(action, KeyAction::Escape) {
                             let _ = try_close_settings(&mut state, &mut config, cfg_path);
                             redraw_spec.full();
+                            continue;
+                        }
+                        if state
+                            .settings
+                            .as_ref()
+                            .is_some_and(|s| s.tab == SettingsTab::Updates)
+                        {
                             continue;
                         }
                         let field = state
@@ -4061,7 +4532,7 @@ pub fn run_form(
                                     let count = match s.tab {
                                         SettingsTab::Agents => config.agents.len(),
                                         SettingsTab::Projects => config.projects.len(),
-                                        SettingsTab::Api => 0,
+                                        SettingsTab::Api | SettingsTab::Updates => 0,
                                     };
                                     let visible = list_visible(&view.layout);
                                     let max_scroll = count.saturating_sub(visible);
@@ -4179,9 +4650,12 @@ pub fn run_form(
                                 let yf = my as f32;
                                 // Tabs.
                                 let mut handled = false;
-                                for tab in
-                                    [SettingsTab::Agents, SettingsTab::Projects, SettingsTab::Api]
-                                {
+                                for tab in [
+                                    SettingsTab::Agents,
+                                    SettingsTab::Projects,
+                                    SettingsTab::Api,
+                                    SettingsTab::Updates,
+                                ] {
                                     if l.tab_rect(tab).contains(xf, yf) {
                                         let _ = switch_settings_tab(
                                             &mut state,
@@ -4502,6 +4976,111 @@ pub fn run_form(
                                             redraw_spec.full();
                                         }
                                     }
+                                    SettingsTab::Updates => {
+                                        let mut handled = false;
+                                        for (policy, rect) in [
+                                            (UpdatePolicy::Auto, l.updates_policy_auto),
+                                            (UpdatePolicy::Notify, l.updates_policy_notify),
+                                            (UpdatePolicy::Off, l.updates_policy_off),
+                                        ] {
+                                            if rect.contains(xf, yf) {
+                                                config.update_policy = policy;
+                                                updater.set_policy(policy);
+                                                if policy == UpdatePolicy::Off {
+                                                    updater.cancel();
+                                                }
+                                                config.normalize_update_state();
+                                                let message = match config.save(cfg_path) {
+                                                    Ok(()) => (
+                                                        "Политика обновлений сохранена."
+                                                            .to_string(),
+                                                        false,
+                                                    ),
+                                                    Err(e) => (
+                                                        format!(
+                                                            "Не удалось сохранить настройки: {e}"
+                                                        ),
+                                                        true,
+                                                    ),
+                                                };
+                                                if let Some(s) = state.settings.as_mut() {
+                                                    s.message = Some(message);
+                                                }
+                                                redraw_spec.full();
+                                                handled = true;
+                                                break;
+                                            }
+                                        }
+                                        if handled {
+                                            continue;
+                                        }
+                                        if l.updates_check_btn.contains(xf, yf) {
+                                            if !updater.view().phase.is_busy() {
+                                                updater.start_manual_check();
+                                                if let Some(s) = state.settings.as_mut() {
+                                                    s.message = None;
+                                                }
+                                            }
+                                            redraw_spec.full();
+                                        } else if l.updates_install_btn.contains(xf, yf) {
+                                            let can_install =
+                                                updater.view().installed_path.is_some()
+                                                    && updater.view().install_writable;
+                                            let installable =
+                                                updater::available_to_install(&config).is_some();
+                                            if can_install
+                                                && installable
+                                                && !updater.view().phase.is_busy()
+                                            {
+                                                updater.start_install(installed.clone());
+                                                if let Some(s) = state.settings.as_mut() {
+                                                    s.message = None;
+                                                }
+                                            }
+                                            redraw_spec.full();
+                                        } else if l.updates_cancel_btn.contains(xf, yf) {
+                                            if updater.view().phase.is_busy() {
+                                                updater.cancel();
+                                                if let Some(s) = state.settings.as_mut() {
+                                                    s.message = None;
+                                                }
+                                            }
+                                            redraw_spec.full();
+                                        } else if l.updates_dismiss_btn.contains(xf, yf) {
+                                            if let Phase::Available { version } =
+                                                updater.view().phase
+                                            {
+                                                if config.dismissed_version.trim() != version {
+                                                    config.dismissed_version = version;
+                                                    config.normalize_update_state();
+                                                    let message = match config.save(cfg_path) {
+                                                        Ok(()) => (
+                                                            "Напоминание скрыто до следующей версии."
+                                                                .to_string(),
+                                                            false,
+                                                        ),
+                                                        Err(e) => (
+                                                            format!(
+                                                                "Не удалось сохранить настройки: {e}"
+                                                            ),
+                                                            true,
+                                                        ),
+                                                    };
+                                                    if let Some(s) = state.settings.as_mut() {
+                                                        s.message = Some(message);
+                                                    }
+                                                }
+                                            }
+                                            redraw_spec.full();
+                                        } else if !l.settings_panel.contains(xf, yf) {
+                                            let _ = try_close_settings(
+                                                &mut state,
+                                                &mut config,
+                                                cfg_path,
+                                            );
+                                            redraw_spec.full();
+                                        }
+                                    }
                                 }
                             } else if let Some(dd) = state.dropdown.as_ref() {
                                 let kind = dd.kind;
@@ -4772,6 +5351,41 @@ pub fn run_form(
             }
         }
 
+        let poll_result = updater.poll(&mut config, cfg_path);
+        let mut snapshot = updater.view();
+        if let Some(error) = poll_result.save_error {
+            let msg = format!("Не удалось сохранить состояние обновления: {error}");
+            if let Some(s) = state.settings.as_mut() {
+                s.message = Some((msg, true));
+            } else {
+                state.set_message_error(msg);
+            }
+            redraw_spec.full();
+        }
+        if poll_result.phase_changed || poll_result.progress_changed || poll_result.config_saved {
+            let updates_open = state
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.tab == SettingsTab::Updates);
+            if updates_open {
+                if poll_result.phase_changed {
+                    updater.should_redraw_progress(&snapshot);
+                    redraw_spec.full();
+                } else if poll_result.progress_changed && updater.should_redraw_progress(&snapshot)
+                {
+                    redraw_spec.full();
+                }
+            } else if state.settings.is_none()
+                && (poll_result.phase_changed || poll_result.config_saved)
+            {
+                redraw_spec.full();
+            }
+        }
+        snapshot.phase = updater.view().phase;
+        *view.updater.borrow_mut() = snapshot;
+        if polled_without_events {
+            thread::sleep(Duration::from_millis(20));
+        }
         if start_requested {
             match attempt_start(
                 &mut state,

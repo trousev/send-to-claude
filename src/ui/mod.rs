@@ -5,6 +5,7 @@ mod gfx;
 mod keys;
 mod keysym_cyrillic;
 mod selection;
+mod updater;
 mod x11;
 
 use std::path::PathBuf;
