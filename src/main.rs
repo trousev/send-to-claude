@@ -1,0 +1,211 @@
+//! send-to-claude entry point.
+//!
+//! Phase 1: core library plus a small CLI for testing capture / config /
+//! template expansion. The X11 overlay + form GUI is implemented later.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use send_to_claude::config::Config;
+use send_to_claude::image::{load_png, save_png};
+use send_to_claude::paths;
+use send_to_claude::screenshot::capture_screen;
+use send_to_claude::template::{expand_template, render_prompt, LaunchContext};
+use send_to_claude::worktree::{default_branch, validate_branch, worktree_path};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Default)]
+struct Args {
+    config: Option<PathBuf>,
+    screenshot: Option<PathBuf>,
+    capture: Option<PathBuf>,
+    dry_run: bool,
+    print_config: bool,
+    help: bool,
+    version: bool,
+    project: Option<String>,
+    prompt: Option<String>,
+    branch: Option<String>,
+    title: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let mut take_value = |name: &str| -> Result<String, String> {
+            match inline.clone() {
+                Some(v) => Ok(v),
+                None => it
+                    .next()
+                    .ok_or_else(|| format!("missing value for {name}")),
+            }
+        };
+        match flag.as_str() {
+            "--help" | "-h" => args.help = true,
+            "--version" | "-V" => args.version = true,
+            "--dry-run" => args.dry_run = true,
+            "--print-config" => args.print_config = true,
+            "--config" => args.config = Some(PathBuf::from(take_value("--config")?)),
+            "--screenshot" => args.screenshot = Some(PathBuf::from(take_value("--screenshot")?)),
+            "--capture" | "--capture-test" => {
+                args.capture = Some(PathBuf::from(take_value("--capture")?))
+            }
+            "--project" => args.project = Some(take_value("--project")?),
+            "--prompt" => args.prompt = Some(take_value("--prompt")?),
+            "--branch" => args.branch = Some(take_value("--branch")?),
+            "--title" => args.title = Some(take_value("--title")?),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(args)
+}
+
+fn print_help() {
+    println!(
+        "send-to-claude {VERSION}\n\
+         Screenshot selection -> prompt -> launch a coding agent.\n\
+         \n\
+         USAGE:\n\
+         \tsend-to-claude [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+         \t-h, --help                 Print this help\n\
+         \t-V, --version              Print version\n\
+         \t--config <path>            Config file (default: {config})\n\
+         \t--screenshot <png>         Use an existing PNG instead of live capture\n\
+         \t--capture <out.png>        Capture the screen via portal to a PNG and exit\n\
+         \t--print-config             Print the effective config and exit\n\
+         \t--dry-run                  Print selected data and expanded command, do not launch\n\
+         \t--project <name>           Project for --dry-run\n\
+         \t--prompt <text>            Prompt for --dry-run\n\
+         \t--branch <branch>          Branch for --dry-run (default: send-YYYYMMDD-HHMMSS)\n\
+         \t--title <title>            Window title for --dry-run\n\
+         \n\
+         Without options the GUI will be started (not implemented in phase 1).",
+        config = paths::config_path().display()
+    );
+}
+
+fn dry_run(args: &Args, cfg_path: &Path) -> Result<(), String> {
+    let cfg = Config::load(cfg_path);
+    println!("config: {}", cfg_path.display());
+    let Some(project) = args.project.as_deref() else {
+        println!("projects: {}", cfg.projects.len());
+        for (name, folder) in &cfg.projects {
+            println!("  {name} = {folder}");
+        }
+        println!("dry-run: no --project selected; nothing to expand");
+        return Ok(());
+    };
+    let folder = cfg
+        .get_project(project)
+        .ok_or_else(|| format!("project '{project}' not found in {}", cfg_path.display()))?
+        .to_string();
+    let branch = args.branch.clone().unwrap_or_else(default_branch);
+    validate_branch(&branch)?;
+    let effective_worktree = if cfg.worktree {
+        worktree_path(Path::new(&folder), &cfg.worktree_pattern, &branch, project)
+            .display()
+            .to_string()
+    } else {
+        folder.clone()
+    };
+    let image = args
+        .screenshot
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let title = args
+        .title
+        .clone()
+        .unwrap_or_else(|| format!("send-to-claude: {project}"));
+    let prompt = render_prompt(args.prompt.as_deref().unwrap_or(""), &image);
+    let ctx = LaunchContext {
+        project: project.to_string(),
+        folder,
+        prompt,
+        agent: cfg.agent.clone(),
+        worktree: effective_worktree,
+        branch,
+        title,
+        image,
+    };
+    println!("project: {}", ctx.project);
+    println!("folder: {}", ctx.folder);
+    println!("worktree: {}", ctx.worktree);
+    println!("branch: {}", ctx.branch);
+    println!("title: {}", ctx.title);
+    println!("image: {}", ctx.image);
+    println!("prompt: {}", ctx.prompt.replace('\n', "\\n"));
+    let expanded = expand_template(&cfg.template, &ctx)?;
+    println!("command: {expanded}");
+    Ok(())
+}
+
+fn run() -> Result<ExitCode, String> {
+    let args = parse_args().map_err(|e| {
+        eprintln!("error: {e}\nTry `send-to-claude --help`.");
+        e
+    })?;
+    if args.help {
+        print_help();
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.version {
+        println!("send-to-claude {VERSION}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let cfg_path = args.config.clone().unwrap_or_else(paths::config_path);
+
+    if let Some(out) = &args.capture {
+        let img = capture_screen()?;
+        save_png(out, &img)?;
+        println!(
+            "captured {}x{} -> {}",
+            img.width,
+            img.height,
+            out.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.print_config {
+        let cfg = Config::load(&cfg_path);
+        print!("{}", cfg.to_text());
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.dry_run {
+        dry_run(&args, &cfg_path)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(shot) = &args.screenshot {
+        let img = load_png(shot)?;
+        println!(
+            "loaded screenshot {}x{} from {}",
+            img.width,
+            img.height,
+            shot.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    eprintln!(
+        "send-to-claude {VERSION}: GUI not implemented yet (phase 1). See --help for CLI test options."
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
