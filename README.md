@@ -19,6 +19,37 @@ install -Dm755 target/release/send-to-claude ~/.local/bin/send-to-claude
 
 Бинарник: `target/release/send-to-claude` (~1.8 МБ).
 
+## Скачать AppImage
+
+Готовые сборки публикуются в [GitHub Releases](https://github.com/trousev/send-to-claude/releases/latest):
+скачайте `send-to-claude-<версия>-x86_64.AppImage`, сделайте исполняемым и запустите:
+
+```sh
+chmod +x send-to-claude-*-x86_64.AppImage
+./send-to-claude-*-x86_64.AppImage --version
+./send-to-claude-*-x86_64.AppImage
+```
+
+Примечания:
+
+- Если система не умеет монтировать AppImage (нет FUSE / `libfuse2`), установите
+  `libfuse2` (в новых Ubuntu — `libfuse2t64`) или запустите с
+  `APPIMAGE_EXTRACT_AND_RUN=1 ./send-to-claude-*.AppImage`.
+- AI-метаданные (DeepInfra) требуют системный `curl`; остальные runtime-зависимости
+  — стандартные `libc`/`libgcc` и системные шрифты, X11/XWayland — из системы.
+- Конфигурация хранится в `~/.config/send-to-claude/config.toml`.
+
+Собрать AppImage локально:
+
+```sh
+scripts/build-appimage.sh
+```
+
+Скрипт собирает release-бинарник, формирует `dist/AppDir` и создаёт
+`dist/send-to-claude-<версия>-x86_64.AppImage`. Нужны `cargo`, `curl` и
+`squashfs-tools` (`mksquashfs`); `appimagetool` при необходимости скачивается в
+`~/.cache/send-to-claude-tools/` (можно указать свой через `APPIMAGETOOL=/path`).
+
 ## Использование
 
 ```sh

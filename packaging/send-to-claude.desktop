@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=send-to-claude
+Comment=Instant screenshot-to-agent bug sender
+Exec=send-to-claude
+Icon=send-to-claude
+Terminal=false
+Categories=Utility;Development;
+StartupWMClass=SendToClaude
+StartupNotify=false
