@@ -78,6 +78,31 @@ workflow `.github/workflows/dependabot-auto-merge.yml` (squash + удалени�
 workflow-файлов также обрабатываются через auto-merge, а релиз запускается
 явным `workflow_dispatch`.
 
+Вместе с AppImage публикуется `SHA256SUMS` (формат `sha256sum`), workflow
+проверяет его через `sha256sum -c` и загружает оба ассета в релиз (включая
+повторное обновление существующего релиза с `--clobber`).
+
+### Автообновление (только AppImage)
+
+Ядро автообновления (`src/update.rs`) работает для запуска из AppImage
+(`$APPIMAGE`); обычный бинарник/`cargo run` себя не подменяет и показывает
+причину в UI. Источник — постоянный URL
+`https://github.com/trousev/send-to-claude/releases/latest/download/SHA256SUMS`
+(один `curl`, без GitHub API): из строки
+`send-to-claude-<версия>-x86_64.AppImage` берутся версия, SHA-256 и имя
+ассета, URL — `releases/download/v<версия>/<ассет>`. Скачанный файл
+проверяется по SHA-256 и magic AppImage type 2 (`\x7fELF` + `AI\x02` по
+смещению 8), получает права текущего образа, атомарно заменяет установленный
+(`<image>.update` → `<image>`, старая копия — `<image>.old`, новый образ
+вступает в силу со следующего запуска). Прерванная/непроверенная загрузка
+удаляется; проверенный `.update` переиспользуется.
+
+Политика задаётся в конфиге `update_policy = off | notify | auto`
+(по умолчанию `auto`): `off` — не проверять, `notify` — только сообщать о
+новой версии, `auto` — проверять, скачивать, проверять сумму и устанавливать.
+Состояние для UI хранится там же: `last_update_check` (Unix-секунды),
+`available_version`, `installed_update_version`, `dismissed_version`.
+
 ## Использование
 
 ```sh
@@ -255,6 +280,11 @@ send-to-claude --dry-run --project icarus --prompt "почини баг" --scree
 api_key =
 last_agent = Claude
 last_project = icarus
+update_policy = auto
+last_update_check = 0
+available_version =
+installed_update_version =
+dismissed_version =
 
 [agents]
 Claude = gnome-terminal --title $title --working-directory $folder -- claude -p $prompt
@@ -269,7 +299,9 @@ icarus = Icarus
 
 Для свежей установки: один профиль агента `Claude` с командой
 `gnome-terminal --title $title --working-directory $folder -- claude -p $prompt`,
-проектов нет, `last_agent = Claude`, `last_project = ""`, `api_key = ""`.
+проектов нет, `last_agent = Claude`, `last_project = ""`, `api_key = ""`,
+`update_policy = auto`, `last_update_check = 0`, строки версий обновления
+пустые.
 
 Формат простой INI-подобный (не настоящий TOML), без зависимостей:
 `key = value`, секции `[agents]`, `[projects]` (имя = путь), `[project_titles]`

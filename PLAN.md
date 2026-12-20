@@ -153,6 +153,26 @@ external orchestrator or the user launch template.
      agent output, fake-key error stay/no leak, no-key error, legacy migration
      smoke); README/PLAN updated; release binary ~1.8 MB.
 
+10. **Phase U1: auto-update core + release checksums — DONE**
+    - `src/update.rs`: strict `Version` (`X.Y.Z`, numeric ordering) and
+      `standing` (never downgrades); `UpdatePolicy { Off, Notify, Auto }`;
+      permanent `SHA256SUMS` source (`releases/latest/download/SHA256SUMS`),
+      pure `parse_sums` for `send-to-claude-<ver>-x86_64.AppImage` (standard
+      or `*` marker, CRLF, x86_64 filter) and `v<version>` asset URLs;
+      `check_latest(curl_cmd)`; pure-Rust streaming SHA-256 with NIST vectors;
+      AppImage detect via `$APPIMAGE` + symlink canonicalization; writability
+      check; cancellable `curl` download with progress and safe HTTPS/timeouts,
+      checksum + ELF/`AI\x02` magic verification, reuse of verified `.update`,
+      executable mode preservation, fsync; atomic `install` with `.old` hard
+      link, backup discard/startup cleanup; tests with fake curl script.
+    - Config: `update_policy` (default `auto`), `last_update_check` (0),
+      `available_version`, `installed_update_version`, `dismissed_version`
+      with old-config defaults and round-trip tests.
+    - Release workflow/script generate, verify and publish `SHA256SUMS` next to
+      the AppImage (idempotent `--clobber` updates both assets); release notes
+      document checksum verification and policy.
+    - UI/settings sync for update checks deferred to phase U2.
+
 ## UX flow (phase B2 implemented)
 
 1. Global hotkey launches `send-to-claude`.
@@ -196,6 +216,11 @@ may appear the first time).
 - `config.rs` — `Config` load/parse/to_text/atomic save; `AgentProfile`,
   `ProjectProfile`; legacy migration; last-selection and profile CRUD helpers;
   API key resolution (`api_key` → env → `~/.secrets`) and secrets parser.
+- `update.rs` — AppImage auto-update core: `Version`, `Standing`, `standing`,
+  `UpdatePolicy`, `LatestRelease`, `check_latest`, `parse_sums`, `sums_url`,
+  `asset_url`, `asset_name`, `Installed`, `sha256`/`sha256_hex`/`sha256_file`,
+  `looks_like_appimage`, `download_and_verify*`, `install`, `discard_backup`,
+  `cleanup_stale`.
 - `ai.rs` — DeepInfra one-shot metadata via `curl`; hand-rolled JSON parser,
   base64, request builder, response/content extraction, branch slugify,
   `ProblemMeta`, `generate_problem_meta`, `parse_problem_meta`.

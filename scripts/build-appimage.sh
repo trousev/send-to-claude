@@ -162,5 +162,14 @@ if [[ ! -f "$OUTPUT" ]]; then
 fi
 chmod +x "$OUTPUT"
 
+SUMS="$DIST/SHA256SUMS"
+echo "==> Generating $SUMS"
+(
+    cd "$DIST"
+    sha256sum "$(basename "$OUTPUT")" > SHA256SUMS
+    sha256sum -c SHA256SUMS
+)
+
 size="$(du -h "$OUTPUT" | cut -f1)"
 echo "==> Done: $OUTPUT ($size)"
+echo "==> Checksums: $SUMS"

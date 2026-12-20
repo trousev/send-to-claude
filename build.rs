@@ -10,7 +10,11 @@ fn git_commit_version(manifest_dir: &str) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let count = String::from_utf8(output.stdout).ok()?.trim().parse::<u64>().ok()?;
+    let count = String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
     if count == 0 {
         return None;
     }

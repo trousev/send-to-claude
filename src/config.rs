@@ -7,6 +7,11 @@
 //! api_key =
 //! last_agent = Claude
 //! last_project = icarus
+//! update_policy = auto
+//! last_update_check = 0
+//! available_version =
+//! installed_update_version =
+//! dismissed_version =
 //!
 //! [agents]
 //! Claude = gnome-terminal --title $title --working-directory $folder -- claude -p $prompt
@@ -33,6 +38,7 @@ use std::path::Path;
 
 use crate::paths;
 use crate::template::{agent_argv_json, json_escape_content, shell_single_quote_content};
+pub use crate::update::UpdatePolicy;
 
 pub const DEFAULT_AGENT_NAME: &str = "Claude";
 pub const DEFAULT_AGENT_COMMAND: &str =
@@ -63,6 +69,17 @@ pub struct Config {
     pub last_project: String,
     pub agents: Vec<AgentProfile>,
     pub projects: Vec<ProjectProfile>,
+    /// Update policy: `off`, `notify` or `auto` (default).
+    pub update_policy: UpdatePolicy,
+    /// Unix seconds of the last successful/attempted update check (0 = never).
+    pub last_update_check: u64,
+    /// Latest release version found by the updater, empty if none/current.
+    pub available_version: String,
+    /// Version installed by the updater that takes effect on the next launch;
+    /// UI shows a restart notice while current != this. Empty if none.
+    pub installed_update_version: String,
+    /// Version for which the user dismissed the update notification.
+    pub dismissed_version: String,
 }
 
 impl Default for Config {
@@ -76,6 +93,11 @@ impl Default for Config {
                 command: DEFAULT_AGENT_COMMAND.to_string(),
             }],
             projects: Vec::new(),
+            update_policy: UpdatePolicy::Auto,
+            last_update_check: 0,
+            available_version: String::new(),
+            installed_update_version: String::new(),
+            dismissed_version: String::new(),
         }
     }
 }
@@ -85,6 +107,11 @@ struct Parsed {
     api_key: Option<String>,
     last_agent: Option<String>,
     last_project: Option<String>,
+    update_policy: Option<String>,
+    last_update_check: Option<String>,
+    available_version: Option<String>,
+    installed_update_version: Option<String>,
+    dismissed_version: Option<String>,
     legacy_agent: Option<String>,
     legacy_template: Option<String>,
     agents: Vec<(String, String)>,
@@ -133,6 +160,23 @@ impl Config {
         s.push_str(&format!(
             "last_project = {}\n",
             encode_value(&self.last_project)
+        ));
+        s.push_str(&format!(
+            "update_policy = {}\n",
+            self.update_policy.as_str()
+        ));
+        s.push_str(&format!("last_update_check = {}\n", self.last_update_check));
+        s.push_str(&format!(
+            "available_version = {}\n",
+            encode_value(&self.available_version)
+        ));
+        s.push_str(&format!(
+            "installed_update_version = {}\n",
+            encode_value(&self.installed_update_version)
+        ));
+        s.push_str(&format!(
+            "dismissed_version = {}\n",
+            encode_value(&self.dismissed_version)
         ));
 
         s.push_str("\n[agents]\n");
@@ -358,6 +402,11 @@ impl Config {
         }
     }
 
+    /// Record the Unix timestamp of the last update check.
+    pub fn set_last_update_check(&mut self, unix_seconds: u64) {
+        self.last_update_check = unix_seconds;
+    }
+
     /// Find the project name whose folder matches `folder`.
     pub fn find_project_by_folder(&self, folder: &str) -> Option<&str> {
         let target = normalize_folder(folder);
@@ -457,6 +506,11 @@ fn parse_raw(text: &str) -> Parsed {
                 "api_key" => p.api_key = Some(value),
                 "last_agent" => p.last_agent = Some(value),
                 "last_project" => p.last_project = Some(value),
+                "update_policy" => p.update_policy = Some(value),
+                "last_update_check" => p.last_update_check = Some(value),
+                "available_version" => p.available_version = Some(value),
+                "installed_update_version" => p.installed_update_version = Some(value),
+                "dismissed_version" => p.dismissed_version = Some(value),
                 "agent" => {
                     p.has_legacy_global = true;
                     p.legacy_agent = Some(value);
@@ -485,7 +539,32 @@ fn fold_pairs(entries: Vec<(String, String)>) -> Vec<(String, String)> {
     out
 }
 
+fn update_fields(p: &Parsed) -> (UpdatePolicy, u64, String, String, String) {
+    let policy = p
+        .update_policy
+        .as_deref()
+        .map(UpdatePolicy::parse)
+        .unwrap_or_default();
+    let last_check = p
+        .last_update_check
+        .as_deref()
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let available = p.available_version.clone().unwrap_or_default();
+    let installed = p.installed_update_version.clone().unwrap_or_default();
+    let dismissed = p.dismissed_version.clone().unwrap_or_default();
+    (policy, last_check, available, installed, dismissed)
+}
+
 fn build_new(p: Parsed) -> Config {
+    let (
+        update_policy,
+        last_update_check,
+        available_version,
+        installed_update_version,
+        dismissed_version,
+    ) = update_fields(&p);
     let agent_entries = if p.saw_agents {
         fold_pairs(p.agents)
     } else {
@@ -540,10 +619,22 @@ fn build_new(p: Parsed) -> Config {
         last_project,
         agents,
         projects,
+        update_policy,
+        last_update_check,
+        available_version,
+        installed_update_version,
+        dismissed_version,
     }
 }
 
 fn build_legacy(p: Parsed) -> Config {
+    let (
+        update_policy,
+        last_update_check,
+        available_version,
+        installed_update_version,
+        dismissed_version,
+    ) = update_fields(&p);
     let old_agent = p.legacy_agent.as_deref().unwrap_or(LEGACY_DEFAULT_AGENT);
     let old_template = p
         .legacy_template
@@ -586,6 +677,11 @@ fn build_legacy(p: Parsed) -> Config {
             command,
         }],
         projects,
+        update_policy,
+        last_update_check,
+        available_version,
+        installed_update_version,
+        dismissed_version,
     }
 }
 
@@ -1167,6 +1263,68 @@ A = $folder $prompt
         assert!(c2.projects.is_empty());
         c2.upsert_agent(" Second ", "cmd");
         assert_eq!(c2.agent_names(), vec!["Claude", "Second"]);
+    }
+
+    #[test]
+    fn update_fields_default_parse_and_roundtrip() {
+        let c = Config::default();
+        assert_eq!(c.update_policy, UpdatePolicy::Auto);
+        assert_eq!(c.last_update_check, 0);
+        assert_eq!(c.available_version, "");
+        assert_eq!(c.installed_update_version, "");
+        assert_eq!(c.dismissed_version, "");
+
+        // Old configs without update keys keep defaults.
+        let old = Config::parse("api_key = k\nlast_agent = Claude\n");
+        assert_eq!(old.update_policy, UpdatePolicy::Auto);
+        assert_eq!(old.last_update_check, 0);
+
+        let text = "update_policy = notify\nlast_update_check = 1700000000\navailable_version = 1.0.20\ninstalled_update_version = 1.0.19\ndismissed_version = 1.0.18\n";
+        let parsed = Config::parse(text);
+        assert_eq!(parsed.update_policy, UpdatePolicy::Notify);
+        assert_eq!(parsed.last_update_check, 1_700_000_000);
+        assert_eq!(parsed.available_version, "1.0.20");
+        assert_eq!(parsed.installed_update_version, "1.0.19");
+        assert_eq!(parsed.dismissed_version, "1.0.18");
+
+        for (raw, expected) in [
+            ("off", UpdatePolicy::Off),
+            ("notify", UpdatePolicy::Notify),
+            ("auto", UpdatePolicy::Auto),
+            ("bogus", UpdatePolicy::Auto),
+        ] {
+            let c = Config::parse(&format!("update_policy = {raw}\n"));
+            assert_eq!(c.update_policy, expected, "{raw}");
+        }
+
+        // Invalid timestamp falls back to 0; keys survive legacy migration.
+        let invalid_ts = Config::parse("last_update_check = soon\n");
+        assert_eq!(invalid_ts.last_update_check, 0);
+        let legacy = Config::parse(
+            "agent = claude\ntemplate = run $folder\nupdate_policy = off\nlast_update_check = 42\navailable_version = 1.0.9\n",
+        );
+        assert_eq!(legacy.agents[0].name, "Default");
+        assert_eq!(legacy.update_policy, UpdatePolicy::Off);
+        assert_eq!(legacy.last_update_check, 42);
+        assert_eq!(legacy.available_version, "1.0.9");
+        let round = Config::parse(&legacy.to_text());
+        assert_eq!(round, legacy);
+
+        let mut c = Config {
+            update_policy: UpdatePolicy::Off,
+            ..Default::default()
+        };
+        c.set_last_update_check(123);
+        c.available_version = "1.0.21".into();
+        c.installed_update_version = "1.0.21".into();
+        c.dismissed_version = "1.0.20".into();
+        let round = Config::parse(&c.to_text());
+        assert_eq!(round, c);
+        let dir = temp_path("update-fields");
+        let path = dir.join("config.toml");
+        c.save(&path).unwrap();
+        assert_eq!(Config::load(&path), c);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

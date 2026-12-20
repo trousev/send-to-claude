@@ -10,3 +10,4 @@ pub mod paths;
 pub mod screenshot;
 pub mod template;
 pub mod timeutil;
+pub mod update;

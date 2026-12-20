@@ -93,14 +93,23 @@ jobs:
             echo "error: expected '$expected', got '$actual'" >&2
             exit 1
           fi
+          sums="dist/SHA256SUMS"
+          (
+            cd dist
+            sha256sum "$(basename "$asset")" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
           echo "ASSET=$asset" >> "$GITHUB_ENV"
-          echo "Verified $asset ($size bytes)"
+          echo "SUMS=$sums" >> "$GITHUB_ENV"
+          echo "Verified $asset ($size bytes) and $sums"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: send-to-claude-${{ env.VERSION }}-AppImage
-          path: dist/send-to-claude-${{ env.VERSION }}-x86_64.AppImage
+          path: |
+            dist/send-to-claude-${{ env.VERSION }}-x86_64.AppImage
+            dist/SHA256SUMS
           retention-days: 30
 
       - name: Publish GitHub Release
@@ -110,16 +119,16 @@ jobs:
           set -euo pipefail
           title="send-to-claude ${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; updating asset with --clobber"
-            gh release upload "$TAG" "$ASSET" --clobber
+            echo "Release $TAG already exists; updating assets with --clobber"
+            gh release upload "$TAG" "$ASSET" "$SUMS" --clobber
             gh release edit "$TAG" --title "$title" --notes-file .github/release-notes.md
           elif git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
             echo "Tag $TAG already exists; creating release for it"
-            gh release create "$TAG" "$ASSET" \
+            gh release create "$TAG" "$ASSET" "$SUMS" \
               --title "$title" \
               --notes-file .github/release-notes.md
           else
-            gh release create "$TAG" "$ASSET" \
+            gh release create "$TAG" "$ASSET" "$SUMS" \
               --title "$title" \
               --notes-file .github/release-notes.md \
               --target "$GITHUB_SHA"
