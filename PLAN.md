@@ -243,6 +243,22 @@ external orchestrator or the user launch template.
       X11 screenshots and live gsettings add/update/remove with original
       custom-keybindings restored.
 
+13. **Phase I: window icon in X11 taskbar/dock/alt-tab — DONE**
+    - Embedded `packaging/send-to-claude-256.png` and
+      `packaging/send-to-claude.png` (512×512) at compile time; `build.rs`
+      reruns when either changes.
+    - Pure `encode_net_wm_icon` packs RGBA→ARGB CARDINALs with
+      `[width, height, pixels...]` per icon, concatenated 256 then 512;
+      decoded once lazily via `OnceLock` and set as EWMH `_NET_WM_ICON`
+      (CARDINAL/32) before mapping both overlay and form windows. Property
+      errors are non-fatal warnings.
+    - Unit tests for encoding/packing, lengths and embedded image decoding;
+      real-display verification on headless Sway + rootful Xwayland confirmed
+      `WM_CLASS=("send-to-claude","SendToClaude")`, `_NET_WM_ICON` type
+      CARDINAL/format 32, 327684 items with 256×256 and 512×512 entries on
+      both windows; AppImage `.desktop` (`Icon=send-to-claude`,
+      `StartupWMClass=SendToClaude`) and hicolor icons unchanged.
+
 ## UX flow (phase B2 implemented)
 
 1. Global hotkey launches `send-to-claude`.

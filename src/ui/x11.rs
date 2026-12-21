@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,9 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
-use send_to_claude::image::RgbaImage;
+use send_to_claude::image::{decode_png, RgbaImage};
 
 use crate::ui::gfx::Canvas;
 use crate::ui::gfx::Rect;
@@ -44,6 +46,7 @@ pub struct X11 {
     pub atom_wm_class: Atom,
     pub atom_net_wm_name: Atom,
     pub atom_net_wm_pid: Atom,
+    pub atom_net_wm_icon: Atom,
     pub atom_net_wm_state: Atom,
     pub atom_net_wm_state_fullscreen: Atom,
     pub atom_net_active_window: Atom,
@@ -53,6 +56,7 @@ pub struct X11 {
     xkb_ok: bool,
     clipboard: RefCell<Option<ClipboardState>>,
     blit_buf: RefCell<Vec<u8>>,
+    icon_data: OnceLock<Vec<u32>>,
 }
 
 struct ClipboardState {
@@ -142,6 +146,38 @@ fn check_blit_bounds(
     Ok(())
 }
 
+/// Encode one or more RGBA images into EWMH `_NET_WM_ICON` CARDINAL values:
+/// for each icon, `[width, height, ARGB pixels...]` with alpha preserved.
+fn encode_net_wm_icon(images: &[&RgbaImage]) -> Vec<u32> {
+    let mut data = Vec::new();
+    for img in images {
+        data.push(img.width);
+        data.push(img.height);
+        for px in img.pixels.chunks_exact(4) {
+            let r = u32::from(px[0]);
+            let g = u32::from(px[1]);
+            let b = u32::from(px[2]);
+            let a = u32::from(px[3]);
+            data.push((a << 24) | (r << 16) | (g << 8) | b);
+        }
+    }
+    data
+}
+
+fn embedded_icon_data() -> Vec<u32> {
+    const ICON_256: &[u8] = include_bytes!("../../packaging/send-to-claude-256.png");
+    const ICON_512: &[u8] = include_bytes!("../../packaging/send-to-claude.png");
+    let mut images = Vec::new();
+    for (name, bytes) in [("256", ICON_256), ("512", ICON_512)] {
+        match decode_png(bytes) {
+            Ok(img) => images.push(img),
+            Err(e) => eprintln!("warning: failed to decode embedded {name}px app icon: {e}"),
+        }
+    }
+    let refs: Vec<&RgbaImage> = images.iter().collect();
+    encode_net_wm_icon(&refs)
+}
+
 impl X11 {
     pub fn connect() -> Result<Self, String> {
         let (conn, screen_num) = RustConnection::connect(None)
@@ -208,6 +244,7 @@ impl X11 {
         let atom_wm_class = intern("WM_CLASS")?;
         let atom_net_wm_name = intern("_NET_WM_NAME")?;
         let atom_net_wm_pid = intern("_NET_WM_PID")?;
+        let atom_net_wm_icon = intern("_NET_WM_ICON")?;
         let atom_net_wm_state = intern("_NET_WM_STATE")?;
         let atom_net_wm_state_fullscreen = intern("_NET_WM_STATE_FULLSCREEN")?;
         let atom_net_active_window = intern("_NET_ACTIVE_WINDOW")?;
@@ -239,6 +276,7 @@ impl X11 {
             atom_wm_class,
             atom_net_wm_name,
             atom_net_wm_pid,
+            atom_net_wm_icon,
             atom_net_wm_state,
             atom_net_wm_state_fullscreen,
             atom_net_active_window,
@@ -248,6 +286,7 @@ impl X11 {
             xkb_ok,
             clipboard: RefCell::new(None),
             blit_buf: RefCell::new(Vec::new()),
+            icon_data: OnceLock::new(),
         })
     }
 
@@ -336,7 +375,24 @@ impl X11 {
         );
     }
 
+    fn set_window_icon(&self, win: Window) {
+        let data = self.icon_data.get_or_init(embedded_icon_data);
+        if data.is_empty() {
+            return;
+        }
+        if let Err(e) = self.conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            self.atom_net_wm_icon,
+            AtomEnum::CARDINAL,
+            data,
+        ) {
+            eprintln!("warning: failed to set _NET_WM_ICON: {e}");
+        }
+    }
+
     fn set_window_properties(&self, win: Window, title: &str, fullscreen: bool) {
+        self.set_window_icon(win);
         // WM_CLASS: instance\0class\0.
         self.set_prop8(
             win,
@@ -1071,6 +1127,42 @@ mod tests {
         );
         assert_eq!(truncate_utf8_bytes("Привет", 3), "П");
         assert_eq!(truncate_utf8_bytes("abc", 2), "ab");
+    }
+
+    #[test]
+    fn net_wm_icon_encoding_packs_argb_and_lengths() {
+        let a = RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![0x11, 0x22, 0x33, 0x44, 0xff, 0x00, 0x80, 0x00],
+        };
+        let b = RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![0x0a, 0x0b, 0x0c, 0xff],
+        };
+        let data = encode_net_wm_icon(&[&a, &b]);
+        assert_eq!(
+            data,
+            vec![2, 1, 0x4411_2233, 0x00ff_0080, 1, 1, 0xff0a_0b0c,]
+        );
+        // Header fields plus one CARDINAL per pixel for each icon.
+        assert_eq!(data.len(), 2 + 2 + 2 + 1);
+    }
+
+    #[test]
+    fn embedded_icons_decode_and_encode_both_sizes() {
+        let data = embedded_icon_data();
+        let mut pos = 0;
+        let mut sizes = Vec::new();
+        while pos < data.len() {
+            let (w, h) = (data[pos], data[pos + 1]);
+            assert!(w > 0 && h > 0);
+            sizes.push((w, h));
+            pos += 2 + (w as usize * h as usize);
+        }
+        assert_eq!(pos, data.len());
+        assert_eq!(sizes, vec![(256, 256), (512, 512)]);
     }
 
     #[test]

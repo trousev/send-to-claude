@@ -23,6 +23,8 @@ fn git_commit_version(manifest_dir: &str) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SEND_TO_CLAUDE_VERSION");
+    println!("cargo:rerun-if-changed=packaging/send-to-claude.png");
+    println!("cargo:rerun-if-changed=packaging/send-to-claude-256.png");
 
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let git_dir = Path::new(&manifest_dir).join(".git");

@@ -19,7 +19,7 @@ cargo build --release
 install -Dm755 target/release/send-to-claude ~/.local/bin/send-to-claude
 ```
 
-Бинарник: `target/release/send-to-claude` (~1.9 МБ).
+Бинарник: `target/release/send-to-claude` (~2.0 МБ, иконка окон встроена в `packaging/send-to-claude*.png`).
 
 ## Скачать AppImage
 
@@ -40,6 +40,10 @@ chmod +x send-to-claude-*-x86_64.AppImage
 - AI-метаданные (DeepInfra) требуют системный `curl`; остальные runtime-зависимости
   — стандартные `libc`/`libgcc` и системные шрифты, X11/XWayland — из системы.
 - Конфигурация хранится в `~/.config/send-to-claude/config.toml`.
+- Иконка приложения (`packaging/send-to-claude.png` / `-256.png`) встроена в
+  бинарник и выставляется окнам выбора области и формы как EWMH
+  `_NET_WM_ICON` (256×256 и 512×512), поэтому видна в доке/панели/alt-tab;
+  в AppImage те же файлы используются для `.desktop`/`.DirIcon`.
 
 Собрать AppImage локально:
 
