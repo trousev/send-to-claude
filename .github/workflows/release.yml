@@ -104,7 +104,7 @@ jobs:
           echo "Verified $asset ($size bytes) and $sums"
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: send-to-claude-${{ env.VERSION }}-AppImage
           path: |
