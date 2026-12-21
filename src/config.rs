@@ -12,6 +12,7 @@
 //! available_version =
 //! installed_update_version =
 //! dismissed_version =
+//! hotkey =
 //!
 //! [agents]
 //! Claude = gnome-terminal --title $title --working-directory $folder -- claude -p $prompt
@@ -80,6 +81,8 @@ pub struct Config {
     pub installed_update_version: String,
     /// Version for which the user dismissed the update notification.
     pub dismissed_version: String,
+    /// GNOME accelerator string for the global hotkey (empty = disabled).
+    pub hotkey: String,
 }
 
 impl Default for Config {
@@ -98,6 +101,7 @@ impl Default for Config {
             available_version: String::new(),
             installed_update_version: String::new(),
             dismissed_version: String::new(),
+            hotkey: String::new(),
         }
     }
 }
@@ -112,6 +116,7 @@ struct Parsed {
     available_version: Option<String>,
     installed_update_version: Option<String>,
     dismissed_version: Option<String>,
+    hotkey: Option<String>,
     legacy_agent: Option<String>,
     legacy_template: Option<String>,
     agents: Vec<(String, String)>,
@@ -178,6 +183,7 @@ impl Config {
             "dismissed_version = {}\n",
             encode_value(&self.dismissed_version)
         ));
+        s.push_str(&format!("hotkey = {}\n", encode_value(&self.hotkey)));
 
         s.push_str("\n[agents]\n");
         for agent in &self.agents {
@@ -542,6 +548,7 @@ fn parse_raw(text: &str) -> Parsed {
                 "available_version" => p.available_version = Some(value),
                 "installed_update_version" => p.installed_update_version = Some(value),
                 "dismissed_version" => p.dismissed_version = Some(value),
+                "hotkey" => p.hotkey = Some(value),
                 "agent" => {
                     p.has_legacy_global = true;
                     p.legacy_agent = Some(value);
@@ -655,6 +662,7 @@ fn build_new(p: Parsed) -> Config {
         available_version,
         installed_update_version,
         dismissed_version,
+        hotkey: p.hotkey.unwrap_or_default(),
     }
 }
 
@@ -713,6 +721,7 @@ fn build_legacy(p: Parsed) -> Config {
         available_version,
         installed_update_version,
         dismissed_version,
+        hotkey: p.hotkey.unwrap_or_default(),
     }
 }
 
@@ -1294,6 +1303,33 @@ A = $folder $prompt
         assert!(c2.projects.is_empty());
         c2.upsert_agent(" Second ", "cmd");
         assert_eq!(c2.agent_names(), vec!["Claude", "Second"]);
+    }
+
+    #[test]
+    fn hotkey_config_default_parse_and_roundtrip() {
+        let c = Config::default();
+        assert_eq!(c.hotkey, "");
+        let old = Config::parse("api_key = k\nlast_agent = Claude\n");
+        assert_eq!(old.hotkey, "");
+        let parsed = Config::parse("hotkey = <Super><Shift>s\n");
+        assert_eq!(parsed.hotkey, "<Super><Shift>s");
+        let mut c = Config {
+            hotkey: "<Control><Alt>t".into(),
+            ..Default::default()
+        };
+        c.upsert_agent("A", "cmd");
+        c.upsert_project("P", "/tmp", "Title");
+        c.api_key = "sk".into();
+        c.available_version = "9.9.9".into();
+        let round = Config::parse(&c.to_text());
+        assert_eq!(round, c);
+        let dir = temp_path("hotkey-fields");
+        let path = dir.join("config.toml");
+        c.save(&path).unwrap();
+        assert_eq!(Config::load(&path), c);
+        let _ = fs::remove_dir_all(&dir);
+        let legacy = Config::parse("agent = claude\ntemplate = run $folder\nhotkey = <Super>h\n");
+        assert_eq!(legacy.hotkey, "<Super>h");
     }
 
     #[test]

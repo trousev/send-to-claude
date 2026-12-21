@@ -100,8 +100,8 @@ fn print_help() {
          \t--branch-name <name>       Branch slug for --dry-run\n\
          \n\
          HOTKEY:\n\
-         \tThe app has no built-in global hotkey. Bind a GNOME custom shortcut\n\
-         \t(Settings -> Keyboard -> Custom Shortcuts) to the binary path.\n\
+         \tThe global hotkey is configured in Settings -> «Горячая клавиша»\n\
+         \t(recorded in-app; registered as a GNOME custom keybinding via gsettings).\n\
          \n\
          --dry-run is CLI-only and takes precedence over --screenshot/--select.",
         config = paths::config_path().display()

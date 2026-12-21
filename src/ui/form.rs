@@ -19,6 +19,7 @@ use send_to_claude::ai::generate_problem_meta;
 use send_to_claude::config::{
     parse_secrets_api_key, validate_agent_name, validate_project_name, Config,
 };
+use send_to_claude::hotkey::{self, HotkeyStatus};
 use send_to_claude::image::{encode_png_bytes, save_shot, scale_bilinear, RgbaImage};
 use send_to_claude::paths;
 use send_to_claude::template::{expand_template, launch, render_prompt, LaunchContext};
@@ -28,8 +29,9 @@ use crate::ui::updater::{self, Phase, StatusTone, Updater, UpdaterView};
 
 use crate::ui::gfx::{rgb, Canvas, Color, Fonts, Rect};
 use crate::ui::keys::{
-    advance_width, coalesce_consecutive, key_action, keysym_to_char, nearest_boundary_advances,
-    wrap_line_index, wrap_lines_advances, KeyAction, KeyState, TextEdit, WrapLine,
+    advance_width, coalesce_consecutive, hotkey_from_keypress, key_action, keysym_to_char,
+    nearest_boundary_advances, wrap_line_index, wrap_lines_advances, KeyAction, KeyState, Keymap,
+    TextEdit, WrapLine,
 };
 use crate::ui::x11::{Cursors, WindowRes, X11};
 
@@ -64,6 +66,7 @@ enum SettingsTab {
     Agents,
     Projects,
     Api,
+    Hotkey,
     Updates,
 }
 
@@ -73,6 +76,7 @@ impl SettingsTab {
             SettingsTab::Agents => "Агенты",
             SettingsTab::Projects => "Проекты",
             SettingsTab::Api => "DeepInfra",
+            SettingsTab::Hotkey => "Горячая клавиша",
             SettingsTab::Updates => "Обновления",
         }
     }
@@ -131,6 +135,8 @@ enum Hover {
     UpdatesInstall,
     UpdatesCancel,
     UpdatesDismiss,
+    HotkeyRecord,
+    HotkeyClear,
     SettingsDone,
     DropdownRow(usize),
     DirRow(usize),
@@ -165,6 +171,7 @@ struct Layout {
     tab_agents: Rect,
     tab_projects: Rect,
     tab_api: Rect,
+    tab_hotkey: Rect,
     tab_updates: Rect,
     settings_done_btn: Rect,
     settings_status_rect: Rect,
@@ -184,6 +191,12 @@ struct Layout {
     project_hint_rect: Rect,
     api_key_input: Rect,
     api_hint_rect: Rect,
+    // Hotkey tab.
+    hotkey_card: Rect,
+    hotkey_record_btn: Rect,
+    hotkey_clear_btn: Rect,
+    hotkey_status_rect: Rect,
+    hotkey_hint_rect: Rect,
     // Updates tab.
     updates_card: Rect,
     updates_policy_auto: Rect,
@@ -229,10 +242,11 @@ impl Layout {
             start_btn: r(1372.0, 832.0, 200.0, 52.0),
             status_rect: r(28.0, 820.0, 960.0, 72.0),
             settings_panel: r(60.0, 28.0, 1480.0, 844.0),
-            tab_agents: r(88.0, 86.0, 160.0, 42.0),
-            tab_projects: r(258.0, 86.0, 160.0, 42.0),
-            tab_api: r(428.0, 86.0, 180.0, 42.0),
-            tab_updates: r(618.0, 86.0, 190.0, 42.0),
+            tab_agents: r(88.0, 86.0, 150.0, 42.0),
+            tab_projects: r(248.0, 86.0, 150.0, 42.0),
+            tab_api: r(408.0, 86.0, 170.0, 42.0),
+            tab_hotkey: r(588.0, 86.0, 210.0, 42.0),
+            tab_updates: r(808.0, 86.0, 170.0, 42.0),
             settings_done_btn: r(1404.0, 788.0, 108.0, 48.0),
             settings_status_rect: r(88.0, 780.0, 1296.0, 58.0),
             list_card: r(88.0, 148.0, 340.0, 616.0),
@@ -251,6 +265,11 @@ impl Layout {
             project_hint_rect: r(474.0, 410.0, 1012.0, 90.0),
             api_key_input: r(474.0, 202.0, 1012.0, 44.0),
             api_hint_rect: r(474.0, 266.0, 1012.0, 260.0),
+            hotkey_card: r(88.0, 148.0, 1424.0, 616.0),
+            hotkey_record_btn: r(120.0, 332.0, 560.0, 72.0),
+            hotkey_clear_btn: r(700.0, 332.0, 220.0, 72.0),
+            hotkey_status_rect: r(120.0, 432.0, 1360.0, 140.0),
+            hotkey_hint_rect: r(120.0, 594.0, 1360.0, 140.0),
             updates_card: r(88.0, 148.0, 1424.0, 616.0),
             updates_policy_auto: r(120.0, 312.0, 442.0, 88.0),
             updates_policy_notify: r(578.0, 312.0, 442.0, 88.0),
@@ -303,6 +322,7 @@ impl Layout {
             SettingsTab::Agents => self.tab_agents,
             SettingsTab::Projects => self.tab_projects,
             SettingsTab::Api => self.tab_api,
+            SettingsTab::Hotkey => self.tab_hotkey,
             SettingsTab::Updates => self.tab_updates,
         }
     }
@@ -328,13 +348,13 @@ fn settings_field_order(tab: SettingsTab) -> &'static [SettingsField] {
             SettingsField::ProjectTitle,
         ],
         SettingsTab::Api => &[SettingsField::ApiKey],
-        SettingsTab::Updates => &[],
+        SettingsTab::Hotkey | SettingsTab::Updates => &[],
     }
 }
 
 fn first_settings_field(tab: SettingsTab) -> SettingsField {
     match tab {
-        SettingsTab::Updates => SettingsField::ApiKey,
+        SettingsTab::Hotkey | SettingsTab::Updates => SettingsField::ApiKey,
         _ => settings_field_order(tab)[0],
     }
 }
@@ -493,6 +513,8 @@ struct SettingsState {
     command_scroll: usize,
     message: Option<(String, bool)>,
     fallback_source: FallbackKey,
+    hotkey_recording: bool,
+    hotkey_status: Option<Result<HotkeyStatus, String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,6 +570,8 @@ impl SettingsState {
             command_scroll: 0,
             message: None,
             fallback_source: FallbackKey::detect(),
+            hotkey_recording: false,
+            hotkey_status: None,
         };
         let agent_idx = config
             .selected_agent()
@@ -653,7 +677,7 @@ fn editor_dirty(s: &SettingsState, config: &Config) -> bool {
         SettingsTab::Agents => agent_draft_dirty(s, config),
         SettingsTab::Projects => project_draft_dirty(s, config),
         SettingsTab::Api => api_draft_dirty(s, config),
-        SettingsTab::Updates => false,
+        SettingsTab::Hotkey | SettingsTab::Updates => false,
     }
 }
 
@@ -810,7 +834,7 @@ fn commit_active(
         SettingsTab::Agents => commit_agent(s, config, cfg_path),
         SettingsTab::Projects => commit_project(s, config, cfg_path),
         SettingsTab::Api => commit_api(s, config, cfg_path),
-        SettingsTab::Updates => Ok(false),
+        SettingsTab::Hotkey | SettingsTab::Updates => Ok(false),
     }
 }
 
@@ -919,7 +943,7 @@ impl FormState {
             return None;
         }
         if let Some(s) = &self.settings {
-            if s.tab == SettingsTab::Updates {
+            if matches!(s.tab, SettingsTab::Updates | SettingsTab::Hotkey) {
                 None
             } else {
                 Some(TextFieldId::Settings(s.focus))
@@ -2089,6 +2113,276 @@ fn draw_updates(
     }
 }
 
+fn canonical_accel_or_raw(s: &str) -> String {
+    hotkey::canonicalize_accelerator(s).unwrap_or_else(|_| s.trim().to_string())
+}
+
+fn hotkey_has_registration(settings: &SettingsState) -> bool {
+    matches!(
+        &settings.hotkey_status,
+        Some(Ok(st)) if st.listed
+            || !st.binding.trim().is_empty()
+            || !st.command.trim().is_empty()
+            || !st.name.trim().is_empty()
+    )
+}
+
+fn hotkey_can_clear(config: &Config, settings: &SettingsState) -> bool {
+    !config.hotkey.trim().is_empty() || hotkey_has_registration(settings)
+}
+
+fn draw_hotkey(
+    canvas: &mut Canvas,
+    view: &View,
+    state: &FormState,
+    config: &Config,
+    settings: &SettingsState,
+) {
+    let s = view.scale;
+    let fonts = view.fonts;
+    let l = &view.layout;
+
+    draw_card(
+        canvas,
+        l.hotkey_card,
+        (12.0 * s) as i32,
+        FIELD_BORDER,
+        EDITOR_BG,
+        1,
+    );
+    let x = l.hotkey_card.x + (32.0 * s) as i32;
+    let y = l.hotkey_card.y;
+    draw_label(
+        canvas,
+        fonts,
+        "Горячая клавиша",
+        x,
+        y + (42.0 * s) as i32,
+        20.0 * s,
+        TEXT,
+    );
+    draw_label(
+        canvas,
+        fonts,
+        "Текущая комбинация",
+        x,
+        y + (88.0 * s) as i32,
+        13.0 * s,
+        MUTED,
+    );
+    let has_hotkey = !config.hotkey.trim().is_empty();
+    let current = if has_hotkey {
+        hotkey::display_accelerator(&config.hotkey)
+    } else {
+        "не задана".to_string()
+    };
+    fonts.draw_text(
+        canvas,
+        &current,
+        x as f32,
+        y as f32 + 140.0 * s,
+        32.0 * s,
+        if has_hotkey { TEXT } else { PLACEHOLDER },
+        true,
+        Some(l.hotkey_card),
+    );
+    if has_hotkey {
+        let canon = fit_with_ellipsis(
+            fonts,
+            &format!("В конфиге: {}", config.hotkey),
+            12.5 * s,
+            (l.hotkey_card.w - (64.0 * s) as i32).max(1) as f32,
+        );
+        fonts.draw_text(
+            canvas,
+            &canon,
+            x as f32,
+            y as f32 + 168.0 * s,
+            12.5 * s,
+            PLACEHOLDER,
+            false,
+            Some(l.hotkey_card),
+        );
+    }
+
+    // Large recorder button / active recording box.
+    let rec = l.hotkey_record_btn;
+    if settings.hotkey_recording {
+        let border = ACCENT_HOVER;
+        canvas.fill_rounded_rect(rec, (14.0 * s) as i32, border);
+        let inner = rec.inset((3.0 * s).round().max(1.0) as i32);
+        canvas.fill_rounded_rect(inner, (11.0 * s) as i32, TAB_ACTIVE);
+        draw_centered(
+            canvas,
+            fonts,
+            rec,
+            "Нажмите комбинацию… (Esc — отмена)",
+            17.0 * s,
+            rgb(0xffffff),
+            true,
+        );
+    } else {
+        let hovered = state.hover == Hover::HotkeyRecord;
+        let bg = if hovered { ACCENT_HOVER } else { ACCENT };
+        canvas.fill_rounded_rect(rec, (14.0 * s) as i32, bg);
+        draw_centered(
+            canvas,
+            fonts,
+            rec,
+            if has_hotkey {
+                "Записать заново"
+            } else {
+                "Записать комбинацию"
+            },
+            18.0 * s,
+            rgb(0xffffff),
+            true,
+        );
+    }
+    let clear_rect = l.hotkey_clear_btn;
+    if hotkey_can_clear(config, settings) && !settings.hotkey_recording {
+        draw_button(
+            canvas,
+            fonts,
+            clear_rect,
+            "Очистить",
+            state.hover == Hover::HotkeyClear,
+            false,
+            s,
+        );
+    } else {
+        draw_button_disabled(canvas, fonts, clear_rect, "Очистить", s);
+    }
+
+    // Registration/status card.
+    let sr = l.hotkey_status_rect;
+    draw_card(canvas, sr, (10.0 * s) as i32, FIELD_BORDER, FIELD, 1);
+    let mut lines: Vec<(String, Color)> = Vec::new();
+    match &settings.hotkey_status {
+        None => lines.push((
+            "Статус GNOME ещё не запрошен — откройте вкладку или нажмите «Записать».".to_string(),
+            MUTED,
+        )),
+        Some(Err(e)) => {
+            lines.push(("gsettings недоступен.".to_string(), ERROR));
+            lines.push((e.clone(), ERROR));
+            lines.push((
+                "Горячая клавиша GNOME требует настроенного gsettings/dconf в сессии GNOME."
+                    .to_string(),
+                MUTED,
+            ));
+        }
+        Some(Ok(st)) => {
+            if st.listed && !st.binding.trim().is_empty() {
+                lines.push((
+                    format!(
+                        "Зарегистрировано в GNOME: {} → {}",
+                        hotkey::display_accelerator(&st.binding),
+                        st.command
+                    ),
+                    INFO,
+                ));
+                let same = has_hotkey
+                    && canonical_accel_or_raw(&st.binding)
+                        == canonical_accel_or_raw(&config.hotkey);
+                if same {
+                    lines.push((
+                        "Комбинация в GNOME совпадает с настройками приложения.".to_string(),
+                        MUTED,
+                    ));
+                } else if has_hotkey {
+                    lines.push((
+                        "В GNOME записана другая комбинация — нажмите «Записать заново», чтобы обновить."
+                            .to_string(),
+                        WARN,
+                    ));
+                } else {
+                    lines.push((
+                        "В конфиге клавиша не задана, но в GNOME осталась регистрация — нажмите «Очистить»."
+                            .to_string(),
+                        WARN,
+                    ));
+                }
+            } else if st.listed {
+                lines.push((
+                    "Путь send-to-claude есть в GNOME, но комбинация не задана.".to_string(),
+                    WARN,
+                ));
+            } else if !has_hotkey {
+                lines.push((
+                    "В GNOME горячая клавиша не зарегистрирована.".to_string(),
+                    MUTED,
+                ));
+            } else {
+                lines.push((
+                    "Не зарегистрировано в GNOME — нажмите «Записать», чтобы зарегистрировать."
+                        .to_string(),
+                    WARN,
+                ));
+            }
+        }
+    }
+    let inner_w = (sr.w - (48.0 * s) as i32).max(1) as f32;
+    for (i, (line, color)) in lines.iter().take(4).enumerate() {
+        let shown = fit_with_ellipsis(fonts, line, 13.5 * s, inner_w);
+        fonts.draw_text(
+            canvas,
+            &shown,
+            (sr.x + (24.0 * s) as i32) as f32,
+            sr.y as f32 + (32.0 + i as f32 * 23.0) * s,
+            13.5 * s,
+            *color,
+            false,
+            Some(sr),
+        );
+    }
+    if let Some(Ok(st)) = &settings.hotkey_status {
+        if st.listed && !st.command.trim().is_empty() {
+            let shown = fit_with_ellipsis(
+                fonts,
+                &format!("Команда: {}", st.command),
+                12.5 * s,
+                inner_w,
+            );
+            fonts.draw_text(
+                canvas,
+                &shown,
+                (sr.x + (24.0 * s) as i32) as f32,
+                sr.y as f32 + (32.0 + lines.len() as f32 * 23.0) * s,
+                12.5 * s,
+                PLACEHOLDER,
+                false,
+                Some(sr),
+            );
+        }
+    }
+
+    draw_hint_lines(
+        canvas,
+        view,
+        l.hotkey_hint_rect,
+        &[
+            (
+                "Нажмите «Записать комбинацию» и введите сочетание с Ctrl, Alt или Super (Shift одного недостаточно).",
+                MUTED,
+            ),
+            (
+                "Поддерживаются латинские буквы и цифры (раскладка игнорируется), F1–F12, Enter, Tab, Space, стрелки, Home/End, PageUp/PageDown, Delete, Insert, Print, Pause, Menu, знаки препинания.",
+                MUTED,
+            ),
+            (
+                "Комбинация сохраняется в конфиге (hotkey) и регистрируется в GNOME через gsettings: org.gnome.settings-daemon.plugins.media-keys → custom-keybindings.",
+                MUTED,
+            ),
+            (
+                "Для AppImage команда обновляется автоматически при следующем запуске; занятые сочетания и ошибки gsettings показываются красным. Работает в GNOME.",
+                PLACEHOLDER,
+            ),
+        ],
+        12.5,
+    );
+}
+
 fn draw_settings(
     canvas: &mut Canvas,
     view: &View,
@@ -2138,6 +2432,7 @@ fn draw_settings(
         SettingsTab::Agents,
         SettingsTab::Projects,
         SettingsTab::Api,
+        SettingsTab::Hotkey,
         SettingsTab::Updates,
     ] {
         let rect = l.tab_rect(tab);
@@ -2483,6 +2778,9 @@ fn draw_settings(
                 true,
                 s,
             );
+        }
+        SettingsTab::Hotkey => {
+            draw_hotkey(canvas, view, state, config, settings);
         }
         SettingsTab::Updates => {
             draw_updates(canvas, view, state, config, settings);
@@ -3217,6 +3515,7 @@ fn settings_hover_at(view: &View, state: &FormState, config: &Config, mx: i32, m
         SettingsTab::Agents,
         SettingsTab::Projects,
         SettingsTab::Api,
+        SettingsTab::Hotkey,
         SettingsTab::Updates,
     ] {
         if l.tab_rect(tab).contains(xf, yf) {
@@ -3302,6 +3601,14 @@ fn settings_hover_at(view: &View, state: &FormState, config: &Config, mx: i32, m
             }
             if l.api_key_input.contains(xf, yf) {
                 return Hover::SettingsField(SettingsField::ApiKey);
+            }
+        }
+        SettingsTab::Hotkey => {
+            if l.hotkey_record_btn.contains(xf, yf) {
+                return Hover::HotkeyRecord;
+            }
+            if l.hotkey_clear_btn.contains(xf, yf) {
+                return Hover::HotkeyClear;
             }
         }
         SettingsTab::Updates => {
@@ -3884,6 +4191,9 @@ fn switch_settings_tab(
         return false;
     };
     if s.tab == tab {
+        if tab == SettingsTab::Hotkey {
+            s.hotkey_status = Some(hotkey::query_status());
+        }
         return true;
     }
     if !try_commit_active(s, config, cfg_path) {
@@ -3894,8 +4204,102 @@ fn switch_settings_tab(
     s.focus = first_settings_field(tab);
     s.confirm_delete_agent = false;
     s.confirm_delete_project = false;
+    s.hotkey_recording = false;
     s.message = None;
+    if tab == SettingsTab::Hotkey {
+        s.hotkey_status = Some(hotkey::query_status());
+    }
     true
+}
+
+/// Intercept a key press while the hotkey recorder is active. Esc cancels
+/// recording without closing settings; modifier-only presses keep waiting;
+/// valid combos are registered via gsettings then saved to config atomically.
+fn handle_hotkey_recording_key(
+    state: &mut FormState,
+    config: &mut Config,
+    cfg_path: &Path,
+    keymap: &Keymap,
+    keycode: u8,
+    x11_state: u16,
+) {
+    let Some(s) = state.settings.as_mut() else {
+        return;
+    };
+    if !s.hotkey_recording {
+        return;
+    }
+    let group0 = KeyState {
+        group: 0,
+        shift: false,
+        caps: false,
+        ctrl: false,
+        alt: false,
+        super_key: false,
+    };
+    let keysym = keymap.keysym_with(keycode, group0);
+    if keysym == 0xff1b {
+        s.hotkey_recording = false;
+        s.message = Some(("Запись отменена.".to_string(), false));
+        return;
+    }
+    match hotkey_from_keypress(keymap, keycode, x11_state) {
+        Ok(None) => {
+            s.message = Some((
+                "Нажмите ещё клавишу… (модификатор ожидается)".to_string(),
+                false,
+            ));
+        }
+        Ok(Some(accel)) => match hotkey::apply_hotkey(&accel, None) {
+            Ok(_) => {
+                let mut next = config.clone();
+                next.hotkey = accel.clone();
+                match next.save(cfg_path) {
+                    Ok(()) => {
+                        *config = next;
+                        s.hotkey_recording = false;
+                        s.message = Some((
+                            format!(
+                                "Сохранено и зарегистрировано: {}",
+                                hotkey::display_accelerator(&accel)
+                            ),
+                            false,
+                        ));
+                        s.hotkey_status = Some(hotkey::query_status());
+                    }
+                    Err(e) => {
+                        // Keep gsettings and config consistent on save failure.
+                        let old = config.hotkey.trim().to_string();
+                        let rollback = if old.is_empty() {
+                            hotkey::remove_hotkey()
+                        } else {
+                            hotkey::apply_hotkey(&old, None).map(|_| ())
+                        };
+                        s.hotkey_recording = false;
+                        let msg = match rollback {
+                            Ok(()) => format!("Не удалось сохранить настройки: {e}"),
+                            Err(re) => format!(
+                                "Не удалось сохранить настройки: {e}; откат gsettings: {re}"
+                            ),
+                        };
+                        s.message = Some((msg, true));
+                        s.hotkey_status = Some(hotkey::query_status());
+                    }
+                }
+            }
+            Err(e) => {
+                // Collision / gsettings error: stop recording, keep previous
+                // config and binding untouched, let user retry explicitly.
+                s.hotkey_recording = false;
+                s.message = Some((e, true));
+                s.hotkey_status = Some(hotkey::query_status());
+            }
+        },
+        Err(e) => {
+            // Invalid combo (e.g. Shift-only): stay recording for a retry.
+            s.message = Some((e, true));
+        }
+    }
 }
 
 fn switch_agent_row(
@@ -4197,6 +4601,12 @@ pub fn run_form(
     };
     let mut updater = Updater::new(&config, installed.clone(), install_writable);
     updater.start_startup(&config, installed.clone());
+    // Re-apply the configured hotkey in the background so a moved AppImage
+    // path/binding self-heals without delaying form startup.
+    let startup_hotkey = config.hotkey.trim().to_string();
+    if !startup_hotkey.is_empty() {
+        thread::spawn(move || send_to_claude::hotkey::sync_on_startup(&startup_hotkey));
+    }
 
     let view = View {
         fonts,
@@ -4345,6 +4755,18 @@ pub fn run_form(
                             keysym_to_char(keysym)
                         );
                     }
+                    if state.settings.as_ref().is_some_and(|s| s.hotkey_recording) {
+                        handle_hotkey_recording_key(
+                            &mut state,
+                            &mut config,
+                            cfg_path,
+                            &keymap,
+                            detail,
+                            u16::from(km_state),
+                        );
+                        redraw_spec.full();
+                        continue;
+                    }
                     let settings_shortcut =
                         is_settings_shortcut(keysym, ctrl, shift, st.alt, st.super_key);
                     let action = key_action(
@@ -4372,11 +4794,9 @@ pub fn run_form(
                             redraw_spec.full();
                             continue;
                         }
-                        if state
-                            .settings
-                            .as_ref()
-                            .is_some_and(|s| s.tab == SettingsTab::Updates)
-                        {
+                        if state.settings.as_ref().is_some_and(|s| {
+                            matches!(s.tab, SettingsTab::Updates | SettingsTab::Hotkey)
+                        }) {
                             continue;
                         }
                         let field = state
@@ -4532,7 +4952,9 @@ pub fn run_form(
                                     let count = match s.tab {
                                         SettingsTab::Agents => config.agents.len(),
                                         SettingsTab::Projects => config.projects.len(),
-                                        SettingsTab::Api | SettingsTab::Updates => 0,
+                                        SettingsTab::Api
+                                        | SettingsTab::Hotkey
+                                        | SettingsTab::Updates => 0,
                                     };
                                     let visible = list_visible(&view.layout);
                                     let max_scroll = count.saturating_sub(visible);
@@ -4654,6 +5076,7 @@ pub fn run_form(
                                     SettingsTab::Agents,
                                     SettingsTab::Projects,
                                     SettingsTab::Api,
+                                    SettingsTab::Hotkey,
                                     SettingsTab::Updates,
                                 ] {
                                     if l.tab_rect(tab).contains(xf, yf) {
@@ -4966,6 +5389,102 @@ pub fn run_form(
                                             );
                                             drag_press_pos = Some((mx, my));
                                             drag_moved = false;
+                                            redraw_spec.full();
+                                        } else if !l.settings_panel.contains(xf, yf) {
+                                            let _ = try_close_settings(
+                                                &mut state,
+                                                &mut config,
+                                                cfg_path,
+                                            );
+                                            redraw_spec.full();
+                                        }
+                                    }
+                                    SettingsTab::Hotkey => {
+                                        if l.hotkey_record_btn.contains(xf, yf) {
+                                            let mut started = false;
+                                            if let Some(s) = state.settings.as_mut() {
+                                                if s.hotkey_recording {
+                                                    s.hotkey_recording = false;
+                                                    s.message = Some((
+                                                        "Запись отменена.".to_string(),
+                                                        false,
+                                                    ));
+                                                } else {
+                                                    s.hotkey_recording = true;
+                                                    started = true;
+                                                    s.message = Some((
+                                                        "Нажмите комбинацию с Ctrl, Alt или Super… (Esc — отмена)"
+                                                            .to_string(),
+                                                        false,
+                                                    ));
+                                                }
+                                            }
+                                            if started {
+                                                if let Some(s) = state.settings.as_mut() {
+                                                    s.hotkey_status = Some(hotkey::query_status());
+                                                }
+                                            }
+                                            redraw_spec.full();
+                                        } else if l.hotkey_clear_btn.contains(xf, yf) {
+                                            let can_clear = state
+                                                .settings
+                                                .as_ref()
+                                                .is_some_and(|s| hotkey_can_clear(&config, s));
+                                            let recording = state
+                                                .settings
+                                                .as_ref()
+                                                .is_some_and(|s| s.hotkey_recording);
+                                            if can_clear && !recording {
+                                                match hotkey::remove_hotkey() {
+                                                    Ok(()) => {
+                                                        let mut next = config.clone();
+                                                        next.hotkey.clear();
+                                                        let msg = match next.save(cfg_path) {
+                                                            Ok(()) => {
+                                                                config = next;
+                                                                (
+                                                                    "Горячая клавиша удалена."
+                                                                        .to_string(),
+                                                                    false,
+                                                                )
+                                                            }
+                                                            Err(e) => {
+                                                                // Keep gsettings and config in
+                                                                // sync if config save failed.
+                                                                let old = config
+                                                                    .hotkey
+                                                                    .trim()
+                                                                    .to_string();
+                                                                if !old.is_empty() {
+                                                                    let _ = hotkey::apply_hotkey(
+                                                                        &old, None,
+                                                                    );
+                                                                }
+                                                                (
+                                                                    format!(
+                                                                        "Не удалось сохранить настройки: {e}"
+                                                                    ),
+                                                                    true,
+                                                                )
+                                                            }
+                                                        };
+                                                        if let Some(s) = state.settings.as_mut() {
+                                                            s.hotkey_recording = false;
+                                                            s.message = Some(msg);
+                                                            s.hotkey_status =
+                                                                Some(hotkey::query_status());
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        if let Some(s) = state.settings.as_mut() {
+                                                            s.hotkey_recording = false;
+                                                            s.message = Some((e, true));
+                                                            s.hotkey_status =
+                                                                Some(hotkey::query_status());
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             redraw_spec.full();
                                         } else if !l.settings_panel.contains(xf, yf) {
                                             let _ = try_close_settings(
@@ -5460,6 +5979,28 @@ mod tests {
         assert_eq!(l.main_hit(1250, 850), Some(MainWidget::CancelBtn));
         assert_eq!(l.main_hit(1400, 850), Some(MainWidget::StartBtn));
         assert_eq!(l.main_hit(30, 30), None);
+    }
+
+    #[test]
+    fn settings_five_tabs_fit_without_overlap() {
+        let l = Layout::new(1600, 900, 1.0);
+        let tabs = [
+            SettingsTab::Agents,
+            SettingsTab::Projects,
+            SettingsTab::Api,
+            SettingsTab::Hotkey,
+            SettingsTab::Updates,
+        ];
+        for (i, a) in tabs.iter().enumerate() {
+            let ra = l.tab_rect(*a);
+            assert!(ra.w > 0 && ra.h > 0);
+            assert!(ra.x >= l.settings_panel.x + 20);
+            assert!(ra.x + ra.w <= l.settings_panel.x + l.settings_panel.w - 20);
+            for b in tabs.iter().skip(i + 1) {
+                assert!(!ra.intersects(l.tab_rect(*b)), "{a:?} overlaps {b:?}");
+            }
+        }
+        assert_eq!(l.tab_rect(SettingsTab::Hotkey), l.tab_hotkey);
     }
 
     #[test]

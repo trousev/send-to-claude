@@ -327,6 +327,28 @@ impl Keymap {
     }
 }
 
+/// Convert an X11 key press into a canonical GNOME accelerator.
+///
+/// The key name is resolved from layout group 0 (physical Latin key) with
+/// Shift/Caps ignored, so the current Russian/other layout does not affect the
+/// result; modifiers come from the raw X11 state mask.
+pub fn hotkey_from_keypress(
+    keymap: &Keymap,
+    keycode: u8,
+    x11_state: u16,
+) -> Result<Option<String>, String> {
+    let state = KeyState {
+        shift: false,
+        caps: false,
+        ctrl: false,
+        group: 0,
+        alt: false,
+        super_key: false,
+    };
+    let keysym = keymap.keysym_with(keycode, state);
+    send_to_claude::hotkey::hotkey_from_keysym(keysym, x11_state)
+}
+
 /// Simple UTF-8 text buffer with a byte-offset cursor and selection anchor
 /// (always on char boundaries), plus bounded undo/redo history.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1245,6 +1267,27 @@ mod tests {
         assert_eq!(km.keysym_with(38, st(true, 0)), 0x41);
         assert_eq!(km.keysym_with(38, st(false, 1)), 0x06c6);
         assert_eq!(km.keysym_with(38, st(true, 1)), 0x06e6);
+    }
+
+    #[test]
+    fn hotkey_conversion_uses_group_zero_and_raw_masks() {
+        let mut syms = vec![0u32; 10 * 3];
+        let row = 10; // keycode 38 with min 37
+        syms[row..row + 4].copy_from_slice(&[0x61, 0x41, 0x06c6, 0x06e6]);
+        let km = Keymap::from_reply(37, 10, &syms);
+        // Even with Russian group active in XKB, group 0 key 'a' is used.
+        assert_eq!(
+            hotkey_from_keypress(&km, 38, 64 | 1).unwrap(),
+            Some("<Shift><Super>a".to_string())
+        );
+        // Ctrl+Alt punctuation/digit physical key.
+        assert_eq!(
+            hotkey_from_keypress(&km, 38, 4 | 8).unwrap(),
+            Some("<Control><Alt>a".to_string())
+        );
+        // Shift-only is rejected; modifier-only keycode (no symbol) waits.
+        assert!(hotkey_from_keypress(&km, 38, 1).is_err());
+        assert_eq!(hotkey_from_keypress(&km, 40, 64).unwrap(), None);
     }
 
     #[test]

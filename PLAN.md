@@ -214,6 +214,35 @@ external orchestrator or the user launch template.
       404 graceful error); screenshots `/tmp/s2c-u2-*.png`; README/PLAN updated;
       release binary size reported.
 
+12. **Phase H: configurable global hotkey via GNOME gsettings + in-app recorder — DONE**
+    - New `src/hotkey.rs` (library module): GTK/GNOME accelerator
+      parse/validate/canonicalize (`<Control><Alt><Shift><Super>key`, `<Ctrl>`
+      alias accepted, require Ctrl/Alt/Super, friendly UI display), layout
+      group-0 X11 keypress → accelerator conversion (Latin physical key
+      independent of Russian layout, raw X11 masks, punctuation/special keys,
+      modifier-only waits, Shift-only rejected), GIO shell-style command
+      quoting (`'` → `'\''`), `$APPIMAGE`/current_exe resolution, GVariant
+      string/string-array parse/format, gsettings wrapper (no shell, `/usr/bin`
+      fallback, `SEND_TO_CLAUDE_GSETTINGS` test override), collision check
+      against other custom keybindings, idempotent `apply_hotkey` (set
+      name/command/binding/enable-in-lockscreen; append our path preserving
+      existing list/order), idempotent `remove_hotkey` (drop only our path,
+      reset our keys), `query_status`, best-effort `sync_on_startup`.
+    - Config: global `hotkey` (default empty, old configs default empty,
+      round-trip/migration tests).
+    - Settings modal: fifth tab «Горячая клавиша» with 5 fitted tabs; current
+      combo, large recorder button/box with recording state, «Очистить»,
+      GNOME registration status/error card, hints; recorder key interception
+      before Esc/Ctrl+,/field handling (Esc cancels recording only,
+      modifier-only waits, valid combo applies+registers+saves atomically,
+      collision/gsettings/invalid errors keep previous state; clear removes
+      only our binding; startup background thread self-heals AppImage command).
+    - Tests: accelerator/keypress/quoting/GVariant unit tests, fake gsettings
+      integration (collision/apply/update/remove preserves other entries,
+      idempotency, missing binary error), config hotkey tests; real-display
+      X11 screenshots and live gsettings add/update/remove with original
+      custom-keybindings restored.
+
 ## UX flow (phase B2 implemented)
 
 1. Global hotkey launches `send-to-claude`.
@@ -225,7 +254,7 @@ external orchestrator or the user launch template.
    **Проект** (dropdown profile), **Промпт** (multiline, auto-focused). Last
    used agent/project are preselected; selection changes persist immediately.
    Profiles are created/edited in the Settings modal (tabs Агенты, Проекты,
-   DeepInfra, Обновления; Ctrl+, or «Настройки» button; Esc/Готово;
+   DeepInfra, Горячая клавиша, Обновления; Ctrl+, or «Настройки» button; Esc/Готово;
    dirty-region typing, auto-apply valid dirty on Done/Esc/tab/selection
    change, inline validation). The Обновления tab manages update policy,
    manual check, background download/install/cancel and dismiss; with `auto`
@@ -249,14 +278,19 @@ external orchestrator or the user launch template.
      external orchestrator.
 7. Exit the app; the terminal/agent is now running.
 
-Global hotkey (GNOME): Settings -> Keyboard -> Custom Shortcuts -> add command
-`/path/to/send-to-claude` bound to a spare shortcut. GNOME runs it on the
-Wayland session; screenshot goes through the portal (single permission prompt
-may appear the first time).
+Global hotkey (GNOME): Settings → «Горячая клавиша» → «Записать комбинацию»;
+the app registers a GNOME custom keybinding via `gsettings`
+(`org.gnome.settings-daemon.plugins.media-keys` custom-keybindings path
+`.../send-to-claude/`), updating the command on startup for AppImage. GNOME
+runs it on the Wayland session; screenshot goes through the portal (single
+permission prompt may appear the first time).
 
 ## Module map (`src/`)
 
 - `lib.rs` — re-exports core modules for the UI binary.
+- `hotkey.rs` — GNOME hotkey: accelerator parse/validate/format, keysym → hotkey
+  mapping, GIO command quoting, GVariant list parse/format, gsettings custom
+  keybinding apply/remove/status/startup sync.
 - `config.rs` — `Config` load/parse/to_text/atomic save; `AgentProfile`,
   `ProjectProfile`; legacy migration; last-selection and profile CRUD helpers;
   API key resolution (`api_key` → env → `~/.secrets`) and secrets parser.
@@ -478,6 +512,13 @@ matching `SEND_TO_CLAUDE_*` env vars).
   directory picker, profile CRUD persistence, relaunch preselection, live
   DeepInfra metadata + harmless agent output, fake-key/no-key error paths,
   legacy migration smoke).
+- Phase H: unit tests for accelerator canonicalization/validation, keysym
+  conversion (letters/digits/punctuation/F-keys/modifiers, group 0 with ru
+  layout, modifier-only, Shift-only rejected), command quoting with spaces and
+  apostrophes, GVariant array parse/format, fake gsettings integration
+  (collision, apply/update preserves other entries, remove/idempotency, missing
+  gsettings error), config hotkey round-trip; real-display screenshots and live
+  gsettings add/update/remove with original custom-keybindings list restored.
 - GUI phase U2: real-display tests with fake `curl` script and fixture
   AppImage (`$APPIMAGE` temp path) covering Notify available/no-replace, Auto
   background install and config preservation, manual check/install, slow
